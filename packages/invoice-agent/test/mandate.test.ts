@@ -56,4 +56,9 @@ describe('the mandate check (judgeInvoice), written in this package', () => {
     assert.throws(() => mandate({ vendor: { id: 'acme', name: 'Acme', address: VENDOR, signer: 'nope' } }), /vendor\.signer/);
     assert.equal(mandate().vendor.signer, undefined, 'absent stays absent (the unsigned path)');
   });
+
+  it('vendor.signer cannot be the agent\'s own paying key (payer), in any letter case', () => {
+    const payer = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
+    assert.throws(() => mandate({ vendor: { id: 'acme', name: 'Acme', address: VENDOR, signer: payer.toLowerCase() } }), /vendor\.signer .* is the agent's own paying key/);
+  });
 });

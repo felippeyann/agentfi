@@ -70,6 +70,10 @@ export function validateMandate(m: Mandate): Mandate {
     bad(`vendor.id ${JSON.stringify(m.vendor.id)} must be 1-32 printable ASCII characters when the mandate names a vault (the vault stores it as bytes32)`);
   }
   if (m.vendor.signer !== undefined && typeof m.vendor.signer !== 'string') bad('vendor.signer must be an address');
+  // The vendor's signing key must not be the agent's own key: the agent would then sign its own payment requests.
+  if (m.vendor.signer !== undefined && addr('vendor.signer', m.vendor.signer) === addr('payer', m.payer)) {
+    bad(`vendor.signer ${m.vendor.signer} is the agent's own paying key (payer): a request it signs itself proves nothing about the vendor`);
+  }
   return {
     ...m, token: addr('token', m.token), payer: addr('payer', m.payer),
     vendor: { ...m.vendor, address: addr('vendor.address', m.vendor.address), ...(m.vendor.signer !== undefined ? { signer: addr('vendor.signer', m.vendor.signer) } : {}) },

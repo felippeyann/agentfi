@@ -43,6 +43,7 @@ const isHash = (h) => typeof h === 'string' && /^0x[0-9a-fA-F]{64}$/.test(h);
 export function requestProblems(q) {
   const p = [];
   if (!q || typeof q !== 'object') return ['request (an object)'];
+  if (q.format !== REQUEST_FORMAT) p.push('request.format');
   if (!isHash(q.digest)) p.push('request.digest');
   if (signatureProblem(q.signature)) p.push('request.signature');
   const d = q.domain ?? {}, m = q.message ?? {};

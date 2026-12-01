@@ -10,7 +10,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import type { Invoice } from '../src/invoice.js';
 import type { Mandate } from '../src/mandate.js';
 import { checkRequest, PAYMENT_REQUEST_TYPES, requestDigest, requestDomain, requestMessage, signatureProblem, signRequest } from '../src/request.js';
-import { checkSignedRequest, signatureProblem as pageSignatureProblem } from '../verify/request.js';
+import { checkSignedRequest, requestProblems, signatureProblem as pageSignatureProblem } from '../verify/request.js';
 
 // Anvil's public development keys (worthless anywhere but a local Anvil).
 const VENDOR_SIGNER_KEY = '0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba' as Hex;
@@ -65,6 +65,15 @@ describe('signatures: one canonical form (65 bytes, v 27/28, low s), on the agen
       assert.equal((bad as { field: string }).field, 'request.signature');
     }
     assert.match(((await run({ ...q, signature: x.highS })) as { reason: string }).reason, /lower half of the curve order/);
+  });
+
+  it('verify/request.js requestProblems: the format must be "agentfi.payment-request"', async () => {
+    const genuine = await sign(inv('INV-1'), 3600);
+    const q = { format: 'agentfi.payment-request', digest: requestDigest(genuine), signature: genuine.signature, domain: genuine.domain, message: genuine.message };
+    assert.deepEqual(requestProblems(q), []);
+    assert.deepEqual(requestProblems({ ...q, format: 'something-else' }), ['request.format']);
+    const { format: _f, ...noFormat } = q;
+    assert.deepEqual(requestProblems(noFormat), ['request.format']);
   });
 });
 
