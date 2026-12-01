@@ -20,5 +20,17 @@ runs = 256
 [profile.ci.fuzz]
 runs = 1000
 
+# Stateful fuzzing (test/invariant): runs x depth handler calls per invariant suite, sized for CI (a few seconds).
+# A deeper local campaign: FOUNDRY_PROFILE=deep forge test --match-contract Invariant
+[profile.default.invariant]
+runs = 64
+depth = 128
+fail_on_revert = false
+
+[profile.deep.invariant]
+runs = 1000
+depth = 500
+fail_on_revert = false
+
 [rpc_endpoints]
 aevum = "https://rpc-test.qday.info"
