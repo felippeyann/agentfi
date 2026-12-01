@@ -28,5 +28,16 @@ allow_paths = ["../contracts"]
 [profile.default.fuzz]
 runs = 256
 
+# Stateful fuzzing (test/invariant), sized for CI. Deeper: FOUNDRY_PROFILE=deep forge test --match-contract Invariant
+[profile.default.invariant]
+runs = 64
+depth = 64
+fail_on_revert = false
+
+[profile.deep.invariant]
+runs = 256
+depth = 500
+fail_on_revert = false
+
 [rpc_endpoints]
 aevum = "https://rpc-test.qday.info"
