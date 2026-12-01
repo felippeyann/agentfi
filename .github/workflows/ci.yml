@@ -175,15 +175,22 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install --disable-pip-version-check slither-analyzer==0.11.3 && solc-select install 0.8.24 && solc-select use 0.8.24
+      # The fail level is on the command line (--fail-low: exit non-zero on any finding of impact low or above), not only
+      # in the JSON's "fail_on" (which Slither applies only while the CLI value is its default). Slither 0.11.3 has no
+      # `--fail-on <level>` flag: --fail-low is its spelling. Checked locally with Slither 0.11.3 on a throwaway copy:
+      # a parameter shadowing a state variable (shadowing-local, low) → non-zero; informational findings only → 0.
       - working-directory: packages/invoice-agent/contracts
-        run: slither . --config-file slither.config.json
-      # erc8004/: our two sources, compiled with solc and the Foundry remappings. Not the whole project: Slither 0.11.3
-      # aborts on the vendored ERC1967Proxy's aliased import ("Contract OZProxy.ERC1967Proxy not found"), and the
-      # vendored code is out of scope anyway. src/Deploy8004.sol (a local deploy helper) is left out for that reason.
+        run: slither . --config-file slither.config.json --fail-low
+      # erc8004/: our two sources, compiled with solc and the Foundry remappings, passed explicitly from
+      # `forge remappings` (so the @openzeppelin/, erc8004/ and invoice-mandate/ imports resolve without relying on
+      # crytic-compile reading foundry.toml for a solc build). Not the whole project: Slither 0.11.3 aborts on the
+      # vendored ERC1967Proxy's aliased import ("Contract OZProxy.ERC1967Proxy not found"), and the vendored code is out
+      # of scope anyway. src/Deploy8004.sol (a local deploy helper) is left out for that reason.
       - working-directory: packages/invoice-agent/erc8004
         run: |
-          slither src/SettledInvoiceFeedback.sol --compile-force-framework solc --config-file slither.config.json
-          slither src/LocalBootstrapUUPS.sol --compile-force-framework solc --config-file slither.config.json
+          REMAPS="$(forge remappings | tr '\n' ' ')"
+          slither src/SettledInvoiceFeedback.sol --compile-force-framework solc --solc-remaps "$REMAPS" --config-file slither.config.json --fail-low
+          slither src/LocalBootstrapUUPS.sol --compile-force-framework solc --solc-remaps "$REMAPS" --config-file slither.config.json --fail-low
 
   # Authorization guarantees on REAL local contracts (S8): each `*.anvil.ts`
   # suite starts its own Anvil and deploys the Foundry artifacts; the ones that
