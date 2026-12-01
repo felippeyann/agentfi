@@ -44,17 +44,28 @@ export interface OnChainMandate {
   vendor: Hex;
   vendorId: string;
   balance: bigint;
+  /** Paid in the current calendar UTC day (0 when the last payment was on an earlier day). */
+  spentToday: bigint;
+  /** `remainingToday()`: what the agent may still pay today under the current daily limit. */
+  remainingToday: bigint;
+  /** The latest block's timestamp (unix seconds), the "now" these values were read at. */
+  blockTime: bigint;
 }
 
 export async function readVault(cfg: ChainConfig): Promise<OnChainMandate> {
   const client = publicClientFor(cfg);
   const address = getAddress(cfg.vault!);
-  const read = <T>(functionName: 'token' | 'operator' | 'mandate') => client.readContract({ address, abi: VAULT_ABI, functionName }) as Promise<T>;
-  const [token, operator, m] = await Promise.all([read<string>('token'), read<string>('operator'), read<readonly [string, number, boolean, string, number, number, Hex]>('mandate')]);
+  const read = <T>(functionName: 'token' | 'operator' | 'mandate' | 'spentToday' | 'day' | 'remainingToday') => client.readContract({ address, abi: VAULT_ABI, functionName }) as Promise<T>;
+  const [token, operator, m, spent, day, remainingToday, block] = await Promise.all([
+    read<string>('token'), read<string>('operator'), read<readonly [string, number, boolean, string, number, number, Hex]>('mandate'),
+    read<number>('spentToday'), read<number>('day'), read<bigint>('remainingToday'), client.getBlock({ blockTag: 'latest' }),
+  ]);
   const balance = (await client.readContract({ address: getAddress(token), abi: [{ type: 'function', name: 'balanceOf', stateMutability: 'view', inputs: [{ name: 'a', type: 'address' }], outputs: [{ name: '', type: 'uint256' }] }], functionName: 'balanceOf', args: [address] })) as bigint;
+  const today = block.timestamp / 86_400n;
   return {
     vault: address, token: getAddress(token), operator: getAddress(operator), agent: getAddress(m[0]), expiresAt: BigInt(m[1]), paused: m[2],
     payTo: getAddress(m[3]), maxPerInvoice: BigInt(m[4]), maxPerDay: BigInt(m[5]), vendor: m[6], vendorId: vendorIdOf(m[6]), balance,
+    spentToday: BigInt(day) === today ? BigInt(spent) : 0n, remainingToday: BigInt(remainingToday), blockTime: block.timestamp,
   };
 }
 
@@ -215,7 +226,7 @@ export function explainVaultRefusal(e: VaultRefusalError, inv: Invoice): { rule:
     case 'MandatePaused':
       return { rule: 'vault:MandatePaused', reason: `The operator has paused the vault: it pays nothing until unpaused.${paidUnknown}`, whatToDo: 'Ask the operator; resubmit the same invoice once the vault is unpaused (it is judged again).' };
     case 'NotAgent':
-      return { rule: 'vault:NotAgent', reason: `This agent's key is not the vault's agent (revoked, or another key was named).${paidUnknown}`, whatToDo: 'Ask the operator to name this agent in the vault (setMandate) or to use the agent it names.' };
+      return { rule: 'vault:NotAgent', reason: `The operator has revoked this agent's key on the vault (or named another key): the chain refuses every payment this key signs, and nothing was signed or sent.${paidUnknown}`, whatToDo: 'Ask the operator: it names an agent again with setMandate (npm run ops -- restore --agent <address> prints the command), and the agent then uses the key the vault names.' };
     case 'MandateChanged':
       return {
         rule: 'vault:MandateChanged',
