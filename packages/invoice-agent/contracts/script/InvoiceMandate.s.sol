@@ -17,6 +17,13 @@ import {InvoiceMandate, ITUSD8} from "../src/InvoiceMandate.sol";
 ///   # 3. the mandate: agent, vendor id, payee, cap per invoice and per day (base units), days until expiry
 ///   forge script script/InvoiceMandate.s.sol --sig "setMandate(address,address,string,address,uint48,uint48,uint256)" \
 ///     <vault> <agent> vendor-1 <payTo> 1000000 1000000 7 --rpc-url aevum --account <name> [--broadcast]
+///   # operator controls, one transaction each (`npm run ops -- pause|unpause|revoke|restore|withdraw` prints these lines):
+///   forge script script/InvoiceMandate.s.sol --sig "pause(address)" <vault> --rpc-url aevum --account <name> [--broadcast]
+///   forge script script/InvoiceMandate.s.sol --sig "unpause(address)" <vault> --rpc-url aevum --account <name> [--broadcast]
+///   forge script script/InvoiceMandate.s.sol --sig "revokeAgent(address)" <vault> --rpc-url aevum --account <name> [--broadcast]
+///   forge script script/InvoiceMandate.s.sol --sig "withdraw(address,uint256)" <vault> 1000000 --rpc-url aevum --account <name> [--broadcast]
+///   forge script script/InvoiceMandate.s.sol --sig "withdrawTo(address,address,uint256)" <vault> <to> 1000000 --rpc-url aevum --account <name> [--broadcast]
+///   (a revoked agent is restored, or replaced by a new key, with setMandate above)
 ///
 /// Environment:
 ///   EXPECTED_CHAIN_ID     default 44005 (QDay Aevum Testnet); any other value is printed loudly (local tests only)
@@ -139,5 +146,77 @@ contract InvoiceMandateScript is Script {
         checkSigner(_signer(), vault.operator());
         vault.setMandate(agent, vendor, payTo, maxPerInvoice, maxPerDay, expiresAt);
         vm.stopBroadcast();
+    }
+
+    /// @notice Every payInvoice reverts MandatePaused from the next block; nothing else changes.
+    function pause(InvoiceMandate vault) external {
+        _checkVault(vault);
+        console.log("== pause vault ==", address(vault));
+        vm.startBroadcast();
+        checkSigner(_signer(), vault.operator());
+        vault.pause();
+        vm.stopBroadcast();
+        _report(vault);
+    }
+
+    /// @notice Lifts the pause (a revoked agent stays revoked).
+    function unpause(InvoiceMandate vault) external {
+        _checkVault(vault);
+        console.log("== unpause vault ==", address(vault));
+        vm.startBroadcast();
+        checkSigner(_signer(), vault.operator());
+        vault.unpause();
+        vm.stopBroadcast();
+        _report(vault);
+    }
+
+    /// @notice Instant revocation: the agent key can no longer pay anything (NotAgent); setMandate names an agent again.
+    function revokeAgent(InvoiceMandate vault) external {
+        _checkVault(vault);
+        (address agent,,,,,,) = vault.mandate();
+        if (agent == address(0)) revert InvoiceMandate.NoAgent(); // already revoked: nothing to sign
+        console.log("== revoke the agent of vault ==", address(vault));
+        console.log("agent being revoked:", agent);
+        vm.startBroadcast();
+        checkSigner(_signer(), vault.operator());
+        vault.revokeAgent();
+        vm.stopBroadcast();
+        _report(vault);
+    }
+
+    /// @notice Returns `amount` base units of tUSD8 from the vault to the operator.
+    function withdraw(InvoiceMandate vault, uint256 amount) external {
+        _checkVault(vault);
+        console.log("== withdraw to the operator (tUSD8) ==", _human(amount));
+        vm.startBroadcast();
+        checkSigner(_signer(), vault.operator());
+        vault.withdraw(amount);
+        vm.stopBroadcast();
+        _report(vault);
+    }
+
+    /// @notice Returns `amount` base units of tUSD8 from the vault to `to` (e.g. when the operator is blacklisted).
+    function withdrawTo(InvoiceMandate vault, address to, uint256 amount) external {
+        _checkVault(vault);
+        console.log("== withdraw (tUSD8) ==", _human(amount));
+        console.log("to:", to);
+        vm.startBroadcast();
+        checkSigner(_signer(), vault.operator());
+        vault.withdrawTo(to, amount);
+        vm.stopBroadcast();
+        _report(vault);
+    }
+
+    function _checkVault(InvoiceMandate vault) internal view {
+        ITUSD8 token = _token();
+        if (address(vault.token()) != address(token)) revert WrongVault(address(vault.token()), address(token));
+    }
+
+    /// @dev The state anyone can read afterwards (npm run ops -- status --vault <vault>, or the verification page).
+    function _report(InvoiceMandate vault) internal view {
+        (address agent,, bool paused,,,,) = vault.mandate();
+        console.log("agent (0x0 = revoked):", agent);
+        console.log("paused:", paused);
+        console.log("vault balance (tUSD8):", _human(vault.token().balanceOf(address(vault))));
     }
 }

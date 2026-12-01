@@ -88,7 +88,7 @@ cd agentfi
 npm ci                 # at the repository root (npm workspaces, one lockfile): installs the whole monorepo, a few minutes
 cd packages/invoice-agent
 npm run demo           # 20-40 s: starts anvil and the agent, runs the scenario, checks invariants, stops everything
-npm run demo:vault     # the same scenario paid through the on-chain InvoiceMandate vault, plus a lost ledger and a pause
+npm run demo:vault     # the same scenario paid through the on-chain InvoiceMandate vault, plus a lost ledger, a pause and a revocation
 npm run demo:requests  # signed payment requests through the vault: paid, refused (unsigned, forged, expired, wrong chain, swapped payee), resend, receipt v2 checked with --request
 npm test               # every test file on a local chain (lost response, races, RPC failures, the lock, guards, confirmation rule and reorgs, the vault path, the tip cap, the verification page and its resend simulation, the session's `--probe-paid`), about 1 to 2 minutes; it prints the count
 npm run typecheck      # tsc --noEmit over src/ and test/
@@ -111,7 +111,7 @@ See [The on-chain vault](#the-on-chain-vault-invoicemandate). Versions, generate
 
 **The keys are Anvil's public development keys** (from Foundry's published `test … junk` mnemonic): fine on a local chain, swept within seconds on any real one. The agent refuses them, and the simulated crashes (`INVOICE_FAIL_AT`), when the mandate names any chain other than Anvil's 31337; and the agent and `ops` refuse to run, and the agent to sign, when the node behind `INVOICE_RPC_URL` serves another chain than the mandate's (`eth_chainId`), so a 31337 mandate pointed at a public RPC stops before anything is signed.
 
-**Running the agent and `ops` yourself** (outside the demo, against your own Anvil): `INVOICE_RPC_URL` (the node), `INVOICE_MANDATE` (the mandate JSON, written with `npm run ops -- mandate …`), `INVOICE_LEDGER` (the SQLite ledger; a `.lock` file appears next to it while the agent runs), and for the agent only `INVOICE_PAYER_KEY` and `INVOICE_PORT` (default 8787). Optional: `INVOICE_CONFIRMATION` (`finalized`, `depth:N`, or `inclusion` on Anvil only), `INVOICE_EXPLORER_URL` (default for 44005: the official explorer), `INVOICE_LOGS_FROM_BLOCK` (first block of the `Transfer` counts), `INVOICE_MAX_GAS_COST` (gas ceiling per transaction in the native coin; required for the agent off 31337). Then `npm run server` and `npm run ops -- status | verify <id> | reconcile`. Inside the demo, `ops verify INV-001` runs while Anvil is still up.
+**Running the agent and `ops` yourself** (outside the demo, against your own Anvil): `INVOICE_RPC_URL` (the node), `INVOICE_MANDATE` (the mandate JSON, written with `npm run ops -- mandate …`), `INVOICE_LEDGER` (the SQLite ledger; a `.lock` file appears next to it while the agent runs), and for the agent only `INVOICE_PAYER_KEY` and `INVOICE_PORT` (default 8787). Optional: `INVOICE_CONFIRMATION` (`finalized`, `depth:N`, or `inclusion` on Anvil only), `INVOICE_EXPLORER_URL` (default for 44005: the official explorer), `INVOICE_LOGS_FROM_BLOCK` (first block of the `Transfer` counts), `INVOICE_MAX_GAS_COST` (gas ceiling per transaction in the native coin; required for the agent off 31337). Then `npm run server` and `npm run ops -- status | verify <id> | reconcile`. Inside the demo, `ops verify INV-001` runs while Anvil is still up. The operator's vault controls (`ops status --vault`, `pause`, `unpause`, `revoke`, `restore`, `withdraw`) print the transaction for the operator to sign and never sign themselves: [Revoke an agent in one transaction](#revoke-an-agent-in-one-transaction).
 
 A 3-minute walkthrough of the same run: [DEMO-SCRIPT.md](DEMO-SCRIPT.md).
 
@@ -289,7 +289,7 @@ The flag is the mandate: `npm run ops -- mandate … --vault 0x<vault>`. With it
 - A payment is `confirmed` only when the receipt has the `Transfer` vault → payee of the exact amount **and** the vault's `InvoiceSettled` for that invoice, payee and amount, under the agent's vendor (its vendor topic and its key).
 - `ops verify`, `ops ask` and the MCP `invoice_status` also read `settlementOf(invoiceId, vendor)` for the agent's vendor and the `InvoiceSettled` event and require them to agree with the receipt (block, amount, payee, agent, vendor); for an invoice the ledger does not know (or refused), they answer **from the vault alone**: `paid_verified` / `pending` with the original transaction, `mismatch`, or "not settled" (`unknown_invoice`), naming a settlement of the same id under another vendor of the vault when there is one. The answer carries a `vault` field.
 
-`npm run demo:vault` runs the whole demo this way (the operator deploys, deposits 100 and sets the mandate; the agent key holds no tUSD8), then restarts the agent on an empty ledger (INV-001 refused by the chain; `ops ask INV-001` answers `paid_verified` from the vault) and pauses the vault. `test/vault.test.ts` covers the same, plus the three crash cases, the vendor switch race and the gas ceiling on the vault call.
+`npm run demo:vault` runs the whole demo this way (the operator deploys, deposits 100 and sets the mandate; the agent key holds no tUSD8), then restarts the agent on an empty ledger (INV-001 refused by the chain; `ops ask INV-001` answers `paid_verified` from the vault), pauses the vault, revokes the agent key (INV-007 refused, `vault:NotAgent`) and names a new key that pays INV-007 ([Revoke an agent in one transaction](#revoke-an-agent-in-one-transaction); `test/demo-vault.test.ts` runs it). `test/vault.test.ts` covers the same, plus the three crash cases, the vendor switch race and the gas ceiling on the vault call.
 
 ### Gas
 
@@ -314,7 +314,7 @@ Run on Aevum on 2026-11-24 (the hashes: [the first public payment](#the-first-pu
 
 | Role | What it is | Holds | Signs |
 |---|---|---|---|
-| **Operator** | the owner's key: payer of the direct path, deployer and operator of the vault | tQDAY for gas (~0.0017 for the three transactions at 1 gwei; keep ~0.003) and the tUSD8 to deposit | deploy, deposit, `setMandate`, and later `pause` / `revokeAgent` / `withdraw` |
+| **Operator** | the owner's key: payer of the direct path, deployer and operator of the vault | tQDAY for gas (~0.0017 for the three transactions at 1 gwei; keep ~0.003) and the tUSD8 to deposit | deploy, deposit, `setMandate`, and later `pause` / `unpause` / `revokeAgent` / `withdraw` / `withdrawTo`: `npm run ops -- pause \| unpause \| revoke \| restore \| withdraw` prints each one ([below](#revoke-an-agent-in-one-transaction)); the operator signs it with `--account`, never a key in a file |
 | **Agent** | a **separate, new key** used only by the invoice agent (`INVOICE_PAYER_KEY` in the session) | **tQDAY only** (gas for `payInvoice`, ~0.0002 per payment; ~0.001 is plenty for a session). Never tUSD8: the payment leaves the vault | `payInvoice` only; a leak of this key pays nobody but the vendor, within the vault's limits |
 | **Vendor** | receives; with `vendor.signer` also signs payment requests | nothing needed | nothing on chain: its **public address** receives. Off chain, only when the mandate names `vendor.signer`: each payment request (EIP-712, a separate signing key) |
 
@@ -389,6 +389,34 @@ npm run session -- --aevum --vault <vault> --vendor <vendor> --by NAME --amount 
 Step 6 of the vault session counts independently, since the session's first block: exactly one `InvoiceSettled` of the vault (this invoice, this payee, this amount) and exactly one `Transfer` vault → vendor, both in the original transaction, and `settlementOf` shows it settled by this agent. **The gas ceiling is the owner's decision:** the default stays 0.0001 tQDAY; the preflight prints the vault call's maximum next to it, and with the default the session stops at the preflight when the vault call could cost more (on Anvil, at ~1 gwei, a first payment's maximum is ~0.000134). Rehearse it locally with `npm run session -- --rehearse --vault --max-gas-cost 0.0002` (it deploys a local vault, operator = Anvil's deployer, agent = another Anvil key, vendor `vendor-1`).
 
 `--probe-paid <id>` (vault mode only) adds one step before the new invoice: the session resends an invoice the vault has **already settled** to the agent, started on an empty ledger. The agent must refuse with `vault:AlreadySettled`, sign nothing and keep its nonce; any other answer stops the session (exit 3). The session first reads `settlementOf(id)` and stops unless that id is settled, so a typo can never pay the probe. It runs before the new payment because the agent's own daily limit is checked before the vault. With `--rehearse` it replays a paid invoice locally first. Tested in `test/session-probe.test.ts`.
+
+### Revoke an agent in one transaction
+
+If the agent key may be compromised, or the agent misbehaves, the operator stops it with **one transaction**, effective from the next block: `revokeAgent()` sets the vault's agent to `0x0`, and every `payInvoice` that key signs then reverts `NotAgent`. Funds, limits, settlements and the pause are untouched. `pause()` is the softer stop (the agent stays named; `unpause()` resumes). Neither needs the agent's cooperation or its key.
+
+**What the operator runs.** `npm run ops -- revoke` (and `pause`, `unpause`, `restore`, `withdraw`) reads the vault, refuses what the contract would revert (or says there is nothing to sign), and **prints** the transaction for the operator to sign on its own machine with its keystore: the deploy script's line (`forge script … --sig "revokeAgent(address)"`, which checks the chain, the token and that the signer is the vault's operator; simulate first, then `--broadcast`) and the same call as one `cast send … --account <name>` line. The `ops` commands never sign, never read a private key and need no key in the environment. Every printed argument is checked against its type and single-quoted; a vendor id read from the chain outside `[A-Za-z0-9._-]` is refused rather than printed.
+
+```bash
+cd packages/invoice-agent
+# read-only, no key: agent, paused, vendor, limits, expiry, spent today, balance, "can the agent pay now?"
+npm run ops -- status --vault <vault> --network aevum
+# prints the transaction; the operator signs it (the forge line from packages/invoice-agent/contracts)
+npm run ops -- revoke --vault <vault> --network aevum --account qday-operator
+#   → cast send '<vault>' 'revokeAgent()' --rpc-url 'https://rpc-test.qday.info' --account 'qday-operator'
+npm run ops -- pause --vault <vault> --network aevum --account qday-operator      # and later: unpause
+# a new agent key (or the same one again): setMandate with the vault's current vendor, payee and limits
+npm run ops -- restore --agent <new agent> --days 7 --vault <vault> --network aevum --account qday-operator
+# money back: to the operator, or --to another address (withdrawTo)
+npm run ops -- withdraw <amount|all> [--to <address>] --vault <vault> --network aevum --account qday-operator
+```
+
+Without `--vault`/`--rpc` they use `INVOICE_RPC_URL` and the mandate file's vault, like the other `ops` commands. `restore` reminds the operator that `setMandate` does not lift a pause and that the agent's mandate file must name the new key (`ops mandate … --payer`), or the agent refuses to start.
+
+**What the agent sees.** Its next invoice is answered `refused`, rule `vault:NotAgent`: "The operator has revoked this agent's key on the vault (or named another key): the chain refuses every payment this key signs, and nothing was signed or sent." The vault's revert shows up in the gas estimate, so nothing is signed, no nonce is used, nothing is broadcast. An agent restarted after the revocation refuses to start (its mandate file and the vault disagree on the agent).
+
+**How anyone can confirm it** (no key): `npm run ops -- status --vault <vault> --network aevum` prints `agent NONE (revoked: no key can pay)` and `paused YES / no`; the [verification page](#the-verification-page-static-read-only-live-at-agentficcverify) shows the vault's mandate with its `agent` (`0x000…0` once revoked) and `paused`; `cast call <vault> "mandate()" --rpc-url https://rpc-test.qday.info` returns them raw, and the explorer shows the `AgentRevoked` / `Paused` events.
+
+`npm run demo:vault` shows it locally (steps 10 and 11): `ops revoke` prints the transaction, the demo signs it with Anvil's deployer key, INV-007 is refused (`vault:NotAgent`, the revoked key signs nothing), `ops status --vault` shows `agent NONE`, then `ops restore` names a new key, the agent restarts with it and INV-007 is paid, while the revoked key is still refused. Tested in `test/ops-controls.test.ts` (the printed `cast send` line, run with Anvil's unlocked operator, changes exactly what `ops status` then shows; refusals; quoting) and `contracts/test/InvoiceMandateScript.t.sol` (the script's `pause`, `unpause`, `revokeAgent`, `withdraw`, `withdrawTo`). Not yet run on Aevum.
 
 ### The verification page (static, read-only; live at agentfi.cc/verify)
 
@@ -601,10 +629,10 @@ The invoice's path through the code, in order:
 - `src/payer.ts` the decision and the reconciliation (ledger first, then the mandate; sign → record → broadcast) → `src/request.ts` the vendor's signed payment request (EIP-712), checked first when the mandate names `vendor.signer` → `src/mandate.ts` the operator's mandate and the verdict
 - `src/ledger.ts` the write-ahead ledger and its lock · `src/chain.ts` the gas rule, signing, broadcast, receipts, `Transfer` logs read in pages · `src/vault.ts` the vault call, its records and its refusals in plain language
 - `src/finality.ts` the confirmation rule (inclusion / finalized / depth, canonical check) · `src/config.ts` environment, guards and the Aevum profile
-- `src/inquiry.ts` "was it paid?" (shared by `ops verify`, `ops ask` and the MCP tool) · `src/ops.ts` the operator CLI · `src/mcp.ts` the read-only MCP server
+- `src/inquiry.ts` "was it paid?" (shared by `ops verify`, `ops ask` and the MCP tool) · `src/ops.ts` the operator CLI · `src/operator.ts` the vault controls it prints for the operator to sign · `src/mcp.ts` the read-only MCP server
 - `src/preflight.ts` the read-only checks · `src/session.ts` the rehearsal and the public session · `src/demo.ts` the scenario · `src/demo-requests.ts` the signed-requests scenario · `src/request-sign.ts` the vendor's signing CLI (`npm run request:sign`)
 - `src/mcp-fixture.ts`, `src/verify-fixture.ts` local synthetic worlds for the MCP server and the verification page · `src/generated/` ABI and bytecode (generated, see above)
-- `contracts/src/InvoiceMandate.sol` the on-chain vault · `contracts/src/LocalTestUSD8.sol` the local test token · `contracts/script/InvoiceMandate.s.sol` the owner's three transactions · `contracts/test/` the Foundry tests (`InvoiceMandateReview.t.sol`: the security review's adversarial cases; `InvoiceMandateScript.t.sol`: the script's guards; `AevumFork.t.sol`: opt-in, the real tUSD8 on a local fork)
+- `contracts/src/InvoiceMandate.sol` the on-chain vault · `contracts/src/LocalTestUSD8.sol` the local test token · `contracts/script/InvoiceMandate.s.sol` the owner's three transactions and the operator controls (pause, unpause, revokeAgent, withdraw, withdrawTo) · `contracts/test/` the Foundry tests (`InvoiceMandateReview.t.sol`: the security review's adversarial cases; `InvoiceMandateScript.t.sol`: the script's guards; `AevumFork.t.sol`: opt-in, the real tUSD8 on a local fork)
 - `scripts/gen-token.mjs` writes or checks `src/generated/` · `scripts/aevum-fork-gas.mjs` the vault's gas on a local fork of Aevum (`npm run gas:aevum-fork`) · `scripts/aevum-fork-renewal.mjs` a mandate renewal and a second payment rehearsed on a local fork of the real vault (read-only toward Aevum)
 - `verify/` the read-only verification page (static, live at agentfi.cc/verify), with the resend simulation; `verify/receipt.js` the portable receipt and its check; `verify/request.js` the signed request in a receipt v2 and its check
 - `scripts/fetch-receipt.mjs`, `scripts/check-receipt.mjs` the receipt from the terminal (`npm run receipt:fetch`, `npm run receipt:check`) · `examples/accounts-payable/` the accounts-payable example (`ap.mjs`, `demo.mjs`, its `books.json`, the public receipt and its expected record)
@@ -616,3 +644,4 @@ Tests (`npm test` runs `test/*.test.ts`; each file starts its own Anvil on a fre
 - `test/finality.test.ts` the confirmation rule, reorgs before confirmation, inconsistent receipts, an unreadable finalized block · `test/config-guard.test.ts` keys, mandate, ledger binding, confirmation settings
 - `test/gas-ceiling.test.ts` the gas ceiling and the signed fields · `test/tip-cap.test.ts` the tip cap, against the Aevum reading of 2026-11-24 · `test/log-pages.test.ts` paged `eth_getLogs`, INCOMPLETE on a failed page
 - `test/vault.test.ts` the agent through the vault · `test/session-probe.test.ts` the session's `--probe-paid` step · `test/mcp.test.ts` the MCP server over stdio · `test/verify-page.test.ts` the verification page's logic and its resend simulation · `test/receipt.test.ts` the portable receipt, its check, the CLI scripts and the accounts-payable example on Anvil · `test/signed-request.test.ts` signed requests on both paths (refusals, resend, crash recovery, a signer added between attempts, the unsigned path) · `test/receipt-request.test.ts` receipt v2 and `--request` · `test/mandate.test.ts` the mandate check · `test/fixtures/` helpers (the lock holder, a free port)
+- `test/ops-controls.test.ts` the operator's vault controls (pause, revoke, restore, withdraw: the printed line signed on Anvil, then `ops status`; refusals; quoting) · `test/demo-vault.test.ts` `npm run demo:vault` end to end, with the revocation steps

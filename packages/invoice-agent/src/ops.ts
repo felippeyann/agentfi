@@ -12,17 +12,27 @@
  *   npm run ops -- resolve <invoiceId> --not-paid --by NAME --note TEXT   closes a STUCK row after the operator checked
  *                                    the payer's transaction at that nonce (refused if our transaction has appeared)
  *
+ * Operator controls on the vault (read the vault, PRINT the transaction for the operator to sign with its own key:
+ * `forge script … --account <name>` or `cast send … --account <name>`; these commands never sign and never read a key):
+ *   npm run ops -- status --vault 0x… [--rpc URL | --network aevum]   the vault alone (no mandate file, no ledger):
+ *                                    agent, paused, vendor, limits, expiry, spent today, balance, can the agent pay now
+ *   npm run ops -- pause | unpause | revoke [--account NAME]
+ *   npm run ops -- restore --agent 0x… [--days 7] [--account NAME]   setMandate naming an agent again (same vendor, limits)
+ *   npm run ops -- withdraw <amount|all> [--to 0x…] [--account NAME]   (to the operator, or withdrawTo)
+ *   each takes --vault / --rpc / --network aevum, or falls back to INVOICE_RPC_URL and the mandate file's vault.
+ *
  * Environment: INVOICE_RPC_URL, INVOICE_MANDATE, INVOICE_LEDGER (as the agent).
  */
-import { getAddress, type Hex } from 'viem';
-import { assertNodeChain, balanceOf, fundsSource, IncompleteLogScanError, receiptOf, transfersFrom } from './chain.js';
+import { getAddress, isAddress, type Hex } from 'viem';
+import { assertNodeChain, balanceOf, fundsSource, IncompleteLogScanError, publicClientFor, receiptOf, transfersFrom, type ChainConfig } from './chain.js';
 import { compareMandates, readVault } from './vault.js';
-import { loadConfig } from './config.js';
+import { KNOWN_NETWORKS, loadConfig } from './config.js';
 import { describeRule, explorerTx, judgeFinality, ruleFor } from './finality.js';
 import { formatUnits6 } from './invoice.js';
 import { Ledger } from './ledger.js';
-import { saveMandate } from './mandate.js';
+import { loadMandate, saveMandate } from './mandate.js';
 import { inquireInvoice, verifyInvoice } from './inquiry.js';
+import { blockers, describeVault, parseAmount, planOperatorAction, printable, renderPlan, shellQuote, type OperatorAction } from './operator.js';
 import { InvoicePayer } from './payer.js';
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -56,6 +66,12 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  if (OPERATOR_COMMANDS.has(cmd!) || (cmd === 'status' && (flag('vault') || flag('rpc') || flag('network')))) {
+    // Read-only too: the operator signs elsewhere, with its own key; no agent key is needed or kept.
+    delete process.env['INVOICE_PAYER_KEY'];
+    return operatorCommand();
+  }
+
   // ask is read-only: it must not hold the key (nor need the signing settings that come with it).
   if (cmd === 'ask') delete process.env['INVOICE_PAYER_KEY'];
   const cfg = loadConfig();
@@ -83,8 +99,10 @@ async function main(): Promise<number> {
     if (cfg.chain.vault) {
       const on = await readVault(cfg.chain);
       const { mismatches, notes } = compareMandates(m, on);
-      console.log(`Vault ${on.vault} (operator ${on.operator}): agent ${on.agent} · vendor "${on.vendorId}" → ${on.payTo} · ${notes.join('; ')}`);
+      console.log(`Vault ${on.vault} (operator ${on.operator}): agent ${on.agent} · vendor "${printable(on.vendorId)}" → ${on.payTo} · ${notes.join('; ')}`);
       for (const x of mismatches) console.log(`  MISMATCH with the mandate file: ${x}`);
+      const b = blockers(on);
+      console.log(`  controls: paused ${on.paused ? 'YES' : 'no'} · agent ${on.agent === '0x0000000000000000000000000000000000000000' ? 'NONE (revoked)' : 'set'} · spent today ${formatUnits6(on.spentToday)} tUSD8, remaining ${formatUnits6(on.remainingToday)} · can the agent pay now? ${b.length ? `NO: ${b.join(', ')}` : 'yes'}`);
     }
     const source = fundsSource(cfg.chain, m.payer);
     const label = cfg.chain.vault ? 'vault' : 'payer';
@@ -177,8 +195,54 @@ async function main(): Promise<number> {
     return 0;
   }
 
-  console.log('usage: npm run ops -- <mandate …|status|verify <invoiceId>|reconcile [<invoiceId>]|ask <invoiceId>|resolve <invoiceId> --not-paid --by NAME --note TEXT>');
+  console.log('usage: npm run ops -- <mandate …|status [--vault 0x… --rpc URL]|verify <invoiceId>|reconcile [<invoiceId>]|ask <invoiceId>|resolve <invoiceId> --not-paid --by NAME --note TEXT|pause|unpause|revoke|restore --agent 0x… [--days N]|withdraw <amount|all> [--to 0x…]>');
   return 2;
+}
+
+const OPERATOR_COMMANDS = new Set(['pause', 'unpause', 'revoke', 'restore', 'withdraw']);
+
+/** The vault and the node: --vault / --rpc / --network aevum, else INVOICE_RPC_URL and the mandate file's vault. */
+async function vaultTarget(): Promise<{ cfg: ChainConfig; rpcFlags: string }> {
+  const network = flag('network');
+  if (network && network !== 'aevum') throw new Error('--network: only aevum is known');
+  const mandatePath = process.env['INVOICE_MANDATE']?.trim();
+  const mandate = mandatePath ? loadMandate(mandatePath) : undefined;
+  const rpcUrl = flag('rpc') ?? (network ? KNOWN_NETWORKS[44005]!.rpcUrl : undefined) ?? process.env['INVOICE_RPC_URL']?.trim();
+  const vault = flag('vault') ?? mandate?.vault;
+  if (!rpcUrl) throw new Error('no node: pass --rpc URL (or --network aevum), or set INVOICE_RPC_URL');
+  if (!vault || !isAddress(vault)) throw new Error('no vault: pass --vault 0x… (or set INVOICE_MANDATE to a mandate file that names one)');
+  const probe: ChainConfig = { rpcUrl, chainId: 0, token: '0x0000000000000000000000000000000000000000' };
+  const chainId = await publicClientFor(probe).getChainId();
+  if (network && chainId !== 44005) throw new Error(`--network aevum, but the node at ${rpcUrl} serves chain ${chainId}`);
+  if (mandate && !flag('vault') && mandate.chainId !== chainId) throw new Error(`the node at ${rpcUrl} serves chain ${chainId}, but the mandate is for chain ${mandate.chainId}`);
+  const cfg: ChainConfig = { rpcUrl, chainId, token: mandate?.token ?? probe.token, vault: getAddress(vault) };
+  const code = await publicClientFor(cfg).getCode({ address: getAddress(vault) });
+  if (!code || code === '0x') throw new Error(`no contract at ${vault} on chain ${chainId}`);
+  return { cfg, rpcFlags: network ? '--network aevum' : `--rpc ${shellQuote(rpcUrl)}` };
+}
+
+async function operatorCommand(): Promise<number> {
+  const { cfg, rpcFlags } = await vaultTarget();
+  const on = await readVault(cfg);
+  const statusCmd = `npm run ops -- status --vault ${on.vault} ${rpcFlags}`;
+  if (cmd === 'status') {
+    for (const l of describeVault(on, cfg.chainId)) console.log(l);
+    return 0;
+  }
+  let action: OperatorAction;
+  if (cmd === 'withdraw') {
+    const to = flag('to');
+    action = { kind: 'withdraw', amount: parseAmount(rest[0], on.balance), ...(to !== undefined ? { to } : {}) };
+  } else if (cmd === 'restore') {
+    const agent = flag('agent');
+    if (!agent) throw new Error('usage: npm run ops -- restore --agent 0x… [--days 7] [--account NAME]');
+    action = { kind: 'restore', agent, days: Number(flag('days') ?? 7) };
+  } else action = { kind: cmd as 'pause' | 'unpause' | 'revoke' };
+  const t = { chainId: cfg.chainId, rpcUrl: cfg.rpcUrl, account: flag('account') ?? 'qday-operator' };
+  const plan = planOperatorAction(action, on, t);
+  console.log(describeVault(on, cfg.chainId).slice(0, 4).join('\n'));
+  for (const l of renderPlan(plan, on, t, statusCmd)) console.log(l);
+  return plan.verdict === 'refused' ? 1 : 0;
 }
 
 // exitCode, not process.exit(): exiting with HTTP keep-alive sockets open trips a libuv assertion on Windows.
