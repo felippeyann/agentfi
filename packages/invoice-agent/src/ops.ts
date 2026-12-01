@@ -4,6 +4,7 @@
  *   npm run ops -- mandate --chain-id N --token 0x… --payer 0x… --vendor-id ID --vendor-name NAME
  *                          --vendor-address 0x… --max-per-invoice 10 --max-per-day 50 [--expires ISO] --by NAME
  *                          [--vault 0x…]   pay through the operator's InvoiceMandate vault (payer = the vault's agent key)
+ *                          [--vendor-signer 0x…]   require a payment request signed by this vendor key (src/request.ts)
  *   npm run ops -- status            the mandate, every invoice in the ledger, balances and on-chain transfers
  *   npm run ops -- verify <invoiceId>  checks a receipt against the chain, independently of the agent's answer
  *   npm run ops -- reconcile [<invoiceId>]  brings open rows up to what the chain says (never signs)
@@ -43,7 +44,7 @@ async function main(): Promise<number> {
       chainId: Number(req('chain-id')),
       token: getAddress(req('token')),
       payer: getAddress(req('payer')),
-      vendor: { id: req('vendor-id'), name: req('vendor-name'), address: getAddress(req('vendor-address')) },
+      vendor: { id: req('vendor-id'), name: req('vendor-name'), address: getAddress(req('vendor-address')), ...(flag('vendor-signer') ? { signer: getAddress(flag('vendor-signer')!) } : {}) },
       maxPerInvoice: req('max-per-invoice'),
       maxPerDay: req('max-per-day'),
       expiresAt: flag('expires') ?? null,
@@ -72,7 +73,7 @@ async function main(): Promise<number> {
   ledger.bindContext({ chainId: cfg.chain.chainId, token: m.token, payer: m.payer, ...(cfg.chain.vault ? { vault: cfg.chain.vault } : {}) });
 
   if (cmd === 'status') {
-    console.log(`Mandate (approved by ${m.approvedBy} at ${m.approvedAt}): pay ${m.vendor.name} (${m.vendor.id}) at ${m.vendor.address}, ≤ ${m.maxPerInvoice} tUSD8 per invoice, ≤ ${m.maxPerDay} per day${m.expiresAt ? `, until ${m.expiresAt}` : ''}`);
+    console.log(`Mandate (approved by ${m.approvedBy} at ${m.approvedAt}): pay ${m.vendor.name} (${m.vendor.id}) at ${m.vendor.address}, ≤ ${m.maxPerInvoice} tUSD8 per invoice, ≤ ${m.maxPerDay} per day${m.expiresAt ? `, until ${m.expiresAt}` : ''}${m.vendor.signer ? `; only requests signed by ${m.vendor.signer}` : ''}`);
     console.log(`Chain ${cfg.chain.chainId} · token ${m.token} · payer ${m.payer} · confirmation ${describeRule(ruleFor(cfg.chain))}`);
     for (const r of ledger.all()) {
       const amt = `${formatUnits6(BigInt(r.amount))} tUSD8`.padStart(13);
