@@ -9,8 +9,8 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
@@ -20,6 +20,7 @@ import { balanceOf, makeChain, type ChainConfig } from '../src/chain.js';
 import { INVOICE_MANDATE_ABI, INVOICE_MANDATE_BYTECODE } from '../src/generated/invoice-mandate.js';
 import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from '../src/generated/local-test-usd8.js';
 import { Ledger } from '../src/ledger.js';
+import { foundryBin } from '../src/local-tools.js';
 import type { Mandate } from '../src/mandate.js';
 import { describeVault, planOperatorAction, parseAmount, printable, shellQuote, ZERO } from '../src/operator.js';
 import { InvoicePayer } from '../src/payer.js';
@@ -38,11 +39,7 @@ const NEW_AGENT = getAddress(privateKeyToAccount(NEW_AGENT_KEY).address);
 const VENDOR = getAddress('0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC');
 const RESCUE = getAddress('0x00000000000000000000000000000000000ae5c0');
 
-const foundry = (name: string) => {
-  const exe = process.platform === 'win32' ? `${name}.exe` : name;
-  const home = join(homedir(), '.foundry', 'bin', exe);
-  return existsSync(home) ? home : exe;
-};
+const foundry = foundryBin;
 
 /** A vault as read, for the pure planning tests. */
 const sample = (o: Partial<OnChainMandate> = {}): OnChainMandate => ({

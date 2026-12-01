@@ -10,9 +10,9 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { createPublicClient, createWalletClient, getAddress, http, parseEther, parseGwei, parseTransaction, type Hex } from 'viem';
@@ -28,6 +28,7 @@ import { FailPointError, InvoicePayer } from '../src/payer.js';
 import { preflight } from '../src/preflight.js';
 import { vendorKey } from '../src/vault.js';
 import { freePort } from './fixtures/free-port.js';
+import { foundryBin } from '../src/local-tools.js';
 
 const PORT = await freePort();
 const ANVIL = `http://127.0.0.1:${PORT}`;
@@ -51,9 +52,7 @@ const raw = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
 
 before(async () => {
-  const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
-  const home = join(homedir(), '.foundry', 'bin', exe);
-  anvil = spawn(existsSync(home) ? home : exe, ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--base-fee', '7', '--silent'], { stdio: 'ignore' });
+  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--base-fee', '7', '--silent'], { stdio: 'ignore' });
   for (let i = 0; i < 100; i++) {
     if (await raw('eth_chainId').then(() => true, () => false)) break;
     await new Promise((r) => setTimeout(r, 100));

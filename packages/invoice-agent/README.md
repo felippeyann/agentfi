@@ -80,7 +80,7 @@ The lost-answer step of that session (the agent killed right after the broadcast
 
 ## Run it
 
-Needs **Node 22.13+** (the ledger uses the built-in `node:sqlite`) and Foundry's **`anvil`** ([install Foundry](https://book.getfoundry.sh/getting-started/installation): `curl -L https://foundry.paradigm.xyz | bash`, then `foundryup`; found on `PATH` or in `~/.foundry/bin`). `forge` is needed only for the contract tests and `npm run build:token`. No wallet, key, faucet or public network is needed: everything runs on your machine (checked on Linux in CI and on Windows 11 with Git Bash and PowerShell 7).
+Needs **Node 22.13+** (the ledger uses the built-in `node:sqlite`) and Foundry's **`anvil`** ([install Foundry](https://book.getfoundry.sh/getting-started/installation): `curl -L https://foundry.paradigm.xyz | bash`, then `foundryup`). **Which binary runs:** `ANVIL_PATH` (and `CAST_PATH`, `FORGE_PATH`) when set, e.g. `ANVIL_PATH=/opt/foundry-1.7.1/anvil npm run demo`; otherwise the first `anvil` on `PATH`; otherwise `~/.foundry/bin` (the demos, fixtures and tests all use `src/local-tools.ts foundryBin`; `npm run build:token` runs `forge` from `PATH`). `forge` is needed only for the contract tests and `npm run build:token`. No wallet, key, faucet or public network is needed: everything runs on your machine (checked on Linux in CI and on Windows 11 with Git Bash and PowerShell 7).
 
 ```bash
 git clone https://github.com/felippeyann/agentfi.git

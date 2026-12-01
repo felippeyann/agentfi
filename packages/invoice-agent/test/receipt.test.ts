@@ -7,8 +7,8 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
@@ -24,6 +24,7 @@ import { vendorKey } from '../src/vault.js';
 import { buildReceipt, checkReceipt, settlementId, type ExpectedInvoice, type Receipt } from '../verify/receipt.js';
 import { rpcClient, verifyInvoice, type Rpc } from '../verify/verify.js';
 import { freePort } from './fixtures/free-port.js';
+import { foundryBin } from '../src/local-tools.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = await freePort();
@@ -39,9 +40,7 @@ const raw = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(RPC, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
 
 before(async () => {
-  const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
-  const home = join(homedir(), '.foundry', 'bin', exe);
-  anvil = spawn(existsSync(home) ? home : exe, ['--port', String(PORT), '--chain-id', '31337', '--silent'], { stdio: 'ignore' });
+  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', '31337', '--silent'], { stdio: 'ignore' });
   for (let i = 0; i < 100; i++) {
     if (await raw('eth_chainId').catch(() => undefined)) return;
     await new Promise((r) => setTimeout(r, 100));

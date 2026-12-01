@@ -23,8 +23,8 @@
  *      INV-007 is paid; the revoked key is still refused.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPublicClient, createWalletClient, getAddress, http, type Hex } from 'viem';
@@ -33,6 +33,7 @@ import { balanceOf, makeChain, transfersFrom, type ChainConfig } from './chain.j
 import { INVOICE_MANDATE_ABI, INVOICE_MANDATE_BYTECODE } from './generated/invoice-mandate.js';
 import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from './generated/local-test-usd8.js';
 import { formatUnits6 } from './invoice.js';
+import { foundryBin } from './local-tools.js';
 import { saveMandate, type Mandate } from './mandate.js';
 import { vaultErrorOf, vendorKey } from './vault.js';
 
@@ -68,12 +69,6 @@ const children: ChildProcess[] = [];
 const cleanup = () => children.forEach((c) => c.exitCode === null && c.kill());
 process.on('exit', cleanup);
 process.on('SIGINT', () => process.exit(130));
-
-function findAnvil(): string {
-  const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
-  const home = join(homedir(), '.foundry', 'bin', exe);
-  return existsSync(home) ? home : exe;
-}
 
 async function rpc(method: string, params: unknown[] = []) {
   const r = await fetch(RPC, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
@@ -146,7 +141,7 @@ async function main() {
   writeFileSync(transcript, '');
   out(`AgentFi × QDay — invoice payment demo${VAULT_MODE ? " through the InvoiceMandate vault" : ""} (LOCAL: Anvil chain ${CHAIN_ID}, LOCAL TEST token, demo data)`);
   out(`Working dir: ${dir}`);
-  const anvil = spawn(findAnvil(), ['--port', String(ANVIL_PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
+  const anvil = spawn(foundryBin('anvil'),['--port', String(ANVIL_PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
   children.push(anvil);
   await waitFor(async () => (await rpc('eth_chainId')) !== undefined, 'anvil');
 
