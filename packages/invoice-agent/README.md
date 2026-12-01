@@ -8,10 +8,10 @@
 
 | Question | Short answer | Where to look |
 |---|---|---|
-| What was built for the challenge? | This package (19–26 Nov 2026): the invoice agent, its write-ahead ledger, the `InvoiceMandate` vault, the operator CLI, the read-only MCP tools, the preflight and session, the verification page (with its resend simulation), and `erc8004/` (ratings anchored in settled invoices, local, not deployed). One pre-existing AgentFi function is reused. | [Before the challenge vs. built for the challenge](#agentfi-before-the-challenge-vs-built-for-the-challenge) |
+| What was built for the challenge? | This package (19–26 Nov 2026): the invoice agent, its write-ahead ledger, the `InvoiceMandate` vault, the operator CLI, the read-only MCP tools, the preflight and session, the verification page (with its resend simulation), and `erc8004/` (ratings anchored in settled invoices, local, not deployed). Signed payment requests were added in Dec 2026. No pre-challenge AgentFi code is imported. | [Before the challenge vs. built for the challenge](#agentfi-before-the-challenge-vs-built-for-the-challenge) |
 | How do I run the demo? | `npm ci` at the repository root, then `npm run demo` (and `npm run demo:vault`) in this folder. Local chain, no key, no network. | [Run it](#run-it) |
 | Where does the operator set the mandate? | Off-chain: `npm run ops -- mandate …` writes the file the agent reads. On-chain: `setMandate` on the vault (`contracts/script/InvoiceMandate.s.sol`). The agent refuses to start when the two disagree. | [The on-chain vault](#the-on-chain-vault-invoicemandate), `src/mandate.ts`, `src/ops.ts` |
-| Who signs what? | The agent key signs only the payment (`payInvoice`, or a direct `transfer`). The operator's key signs deploy, deposit, `setMandate`, pause, withdraw. The vendor signs nothing. | [Three keys, three roles](#aevum-testnet-the-owners-three-transactions) |
+| Who signs what? | The agent key signs only the payment (`payInvoice`, or a direct `transfer`). The operator's key signs deploy, deposit, `setMandate`, pause, withdraw. The vendor signs each payment request (EIP-712, `npm run request:sign`) when the mandate names its key (`vendor.signer`); without it, the vendor signs nothing. | [Three keys, three roles](#aevum-testnet-the-owners-three-transactions), [Signed payment requests](#signed-payment-requests) |
 | What if the agent crashes after broadcasting? | The signed transaction was recorded in the ledger before it was sent, so the resend finds it by hash and answers with the original transaction; nothing new is signed. | [How it works](#how-it-works), `src/payer.ts`, `test/lost-response.test.ts`, `test/vault.test.ts` |
 | Where do I see there was a single transfer? | On-chain: the vault's `settlementOf` and the transaction's two logs. Locally: `ops verify` counts every transfer to the payee since the session's first block, in pages; a page that fails makes the check INCOMPLETE, never verified. | [Check it yourself](#the-first-public-payment-on-aevum-check-it-yourself), `test/log-pages.test.ts` |
 | How do I check the proof without a wallet? | Open the verification page link, or run the three `cast` reads below: public RPC, no key. | [Check it yourself](#the-first-public-payment-on-aevum-check-it-yourself) |
@@ -21,7 +21,9 @@ The path of one invoice, from the mandate to the receipt:
 
 ```mermaid
 flowchart TD
-  INV["POST /invoices (invoice id = idempotency key)"] --> J{"Same id in the ledger?"}
+  INV["POST /invoices (invoice id = idempotency key) + the vendor's signed request"] --> SIG{"vendor.signer in the mandate? Then: request signed by it, this chain and vault, not expired, fields = invoice"}
+  SIG -- "fails" --> SREF["refused with a reason; nothing signed, no ledger row (the id stays payable)"]
+  SIG -- "holds, or no vendor.signer" --> J{"Same id in the ledger?"}
   OP["Operator: mandate file (ops mandate) and, with a vault, setMandate on-chain"] --> MAN
   J -- "yes: same content" --> REC["Reconcile that row against the chain (never sign again)"]
   J -- "yes: other content" --> CON["conflict, not paid"]
@@ -87,6 +89,7 @@ npm ci                 # at the repository root (npm workspaces, one lockfile): 
 cd packages/invoice-agent
 npm run demo           # 20-40 s: starts anvil and the agent, runs the scenario, checks invariants, stops everything
 npm run demo:vault     # the same scenario paid through the on-chain InvoiceMandate vault, plus a lost ledger and a pause
+npm run demo:requests  # signed payment requests through the vault: paid, refused (unsigned, forged, expired, wrong chain, swapped payee), resend, receipt v2 checked with --request
 npm test               # every test file on a local chain (lost response, races, RPC failures, the lock, guards, confirmation rule and reorgs, the vault path, the tip cap, the verification page and its resend simulation, the session's `--probe-paid`), about 1 to 2 minutes; it prints the count
 npm run typecheck      # tsc --noEmit over src/ and test/
 ```
@@ -169,6 +172,8 @@ Tested on a local chain (`npm test`; which file covers what: [Files](#files)): c
 | **Guarantee** | "Paid" only once the block meets the confirmation rule and is canonical; `finalized` on Aevum | `test/finality.test.ts`; the public payment's block is at or below `finalized` (`cast` reads above) |
 | **Guarantee** | A transfer count that could not read every log page is never "verified" | `test/log-pages.test.ts` |
 | **Guarantee** | A stolen agent key pays only the registered payee, within the vault's cap and daily limit, until the expiry | `contracts/test/InvoiceMandate.t.sol` (`test_compromisedAgentKey_cannotPayAnyoneElse_norExceedLimits`) |
+| **Guarantee** | With `vendor.signer` in the mandate, the agent signs a payment only for an invoice that comes with a request signed by that key, for this chain and vault, not expired, every field equal to the invoice: a forged or injected invoice, a swapped payee or amount, a request replayed on another chain or vault is refused before anything is signed, and the invoice number stays payable. Required on every submission, resends and crash recoveries included | `test/signed-request.test.ts` |
+| **Limit** | Signed requests are checked by the agent, not by the vault: a stolen **agent** key still pays the registered payee within the vault's limits without any request. Without `vendor.signer` (backward compatible: the public Aevum session and the older tests) unsigned invoices are paid as before. `ops reconcile` (operator, never signs) may re-send the bytes of a payment already signed without asking for the request | [Signed payment requests](#signed-payment-requests) |
 | **Assumption** | The operator is trusted (it names the agent and the payee, and can withdraw) | by design: [its limits](#the-on-chain-vault-invoicemandate) |
 | **Assumption** | One RPC is trusted for receipts, the head and `finalized`; the explorer link lets anyone check independently | [Limits of the rule](#when-the-operator-can-trust-the-receipt) |
 | **Assumption** | One agent process per ledger file (enforced by a lock); whoever submits invoices keeps the vendor's invoice number stable | `test/review-fixes.test.ts` (the lock) |
@@ -176,6 +181,16 @@ Tested on a local chain (`npm test`; which file covers what: [Files](#files)): c
 | **Limit** | No fee bumping: a transaction stuck in the mempool stays `pending` and the session stops | [Stop criteria](#aevum-testnet-preflight-and-the-public-session) |
 | **Limit** | The daily limit is per calendar UTC day (up to 2× around midnight); a stolen key can dust-settle future ids | `contracts/test/InvoiceMandateReview.t.sol` (the two `_documented` tests) |
 | **Limit** | One public payment is a single observation of the Aevum RPC's behaviour; not audited | [What is missing](#what-is-missing-for-aevum-testnet) |
+
+### Signed payment requests
+
+Without them, whatever can `POST /invoices` (a compromised inbox, a prompt-injected upstream agent) chooses what the agent pays, within the mandate. With them, the vendor signs what it asks to be paid and the agent pays only that (`src/request.ts`; added Dec 2026).
+
+- **The operator opts in** by naming the vendor's signing address: `npm run ops -- mandate … --vendor-signer 0x…` (`vendor.signer` in the mandate). **If it is set, signatures are required; if it is absent, the unsigned path keeps working unchanged** (the public Aevum session and the earlier tests run that way).
+- **The vendor signs** an EIP-712 `PaymentRequest`: domain `AgentFi Invoice Payment Request` v1, `chainId`, `verifyingContract` = the vault (or the payer's address on the direct path); fields `invoiceId`, `invoiceHash` (the invoice's content hash), `vendorId`, `payTo`, `amount` (base units), `token`, `expiresAt` (unix seconds), `nonce` (32 random bytes). `VENDOR_SIGNER_KEY=0x… npm run request:sign -- --invoice inv.json --mandate mandate.json [--expires-in 3600] [--out body.json]` writes the body to POST: the invoice plus `request`. The key is read from the environment only and never printed.
+- **The agent refuses before signing any transaction**, with a plain-language reason, no ledger row (the invoice number stays payable) and its nonce unused: `request:unsigned`, `request:malformed`, `request:wrongChain`, `request:wrongVault`, `request:wrongSigner` (forged, or a field changed after signing), `request:expired`, `request:mismatch` (names the field: `invoiceId`, `vendorId`, `payTo`, `amount`, `token`, `invoiceHash`).
+- **Once per request, across crashes:** the write-ahead ledger is unchanged; the same invoice resent with its request returns the original receipt, which carries `request.digest`, `request.signature` and `request.signer`. A resend or crash recovery also needs a valid request (an unsigned resend is refused, nothing new is signed); a request that expired after its payment was signed still gets the original answer, since nothing new is signed for it.
+- **What it does not stop:** the vault contract does not verify the vendor's signature, so a stolen agent key can still pay the registered payee within the vault's limits without any request (see the vault's limits).
 
 ## When the operator can trust the receipt
 
@@ -301,7 +316,7 @@ Run on Aevum on 2026-11-24 (the hashes: [the first public payment](#the-first-pu
 |---|---|---|---|
 | **Operator** | the owner's key: payer of the direct path, deployer and operator of the vault | tQDAY for gas (~0.0017 for the three transactions at 1 gwei; keep ~0.003) and the tUSD8 to deposit | deploy, deposit, `setMandate`, and later `pause` / `revokeAgent` / `withdraw` |
 | **Agent** | a **separate, new key** used only by the invoice agent (`INVOICE_PAYER_KEY` in the session) | **tQDAY only** (gas for `payInvoice`, ~0.0002 per payment; ~0.001 is plenty for a session). Never tUSD8: the payment leaves the vault | `payInvoice` only; a leak of this key pays nobody but the vendor, within the vault's limits |
-| **Vendor** | receive-only | nothing needed | nothing: only its **public address** is used |
+| **Vendor** | receives; with `vendor.signer` also signs payment requests | nothing needed | nothing on chain: its **public address** receives. Off chain, only when the mandate names `vendor.signer`: each payment request (EIP-712, a separate signing key) |
 
 **Importing a key kept in a password manager into a Foundry keystore**, without the key ever touching disk in plain text or the shell history:
 
@@ -398,6 +413,9 @@ The page's answer is for a person. A business system (accounts payable, an ERP) 
 | `amount` | `units` (a decimal string of base units), `decimals` 6, `display` | the event |
 | `payment` | `txHash`, `blockNumber`, `blockHash`, `blockTime`, `agent`, and the two `events` with their `logIndex` (`InvoiceSettled` from the vault, `Transfer` vault → payee) | the transaction receipt |
 | `finality`, `issued`, `explorer` | the rule (`finalized`) and the finalized block when the receipt was issued; when, and from which RPC | informative only |
+| `request` (version 2 only) | the vendor's signed payment request: `digest`, `signature`, `domain`, `message` | the agent's answer (`receipt.request`), attached by `npm run receipt:fetch -- … --request <agent-answer.json>`; checked below |
+
+**Version 2 and `--request`** (Dec 2026). A receipt built with the agent's accepted request is version 2; version 1 receipts stay valid and are checked as before. `checkReceipt({ rpc, receipt, expected, eip712 })` (with `eip712` = viem's `hashTypedData` and `recoverTypedDataAddress`, passed in so `verify/` keeps no dependencies; the page does not run this check yet) and `npm run receipt:check -- … --request` add one last step: the request must recover to `vendorSigner` in **your** record (the vendor's signing key, required for this check), its digest must be the EIP-712 digest of its fields, and every signed field (chain, vault, invoice id, vendor, payee, amount, token, invoice hash) must equal the payment on chain. Otherwise `request_invalid` (no request, malformed, bad digest, another signer) or `request_mismatch` (names the field), both `reject`. The expiry is not checked here: it bounds when the agent may sign, and the signing time is not on chain.
 
 **The check** is `checkReceipt({ rpc, receipt, expected })`: read-only, no wallet. `expected` is **your own record** of the invoice: network, vault, token, invoice id, vendor id, payee, and amount in base units. It is never copied from the receipt. The check runs in this order:
 1. **The receipt against your record.** Its claims must equal your record, otherwise the result is `divergent` and the chain is not read. A valid receipt of another invoice or another vault stops here.
@@ -418,6 +436,8 @@ The page's answer is for a person. A business system (accounts payable, an ERP) 
 | `pending` | retry | paid, not finalized yet (about an hour on Aevum) |
 | `inconclusive` | retry | no evidence either way: the chain could not be read, the node answered in a degraded way (another chain, an empty `eth_call`, no event or no receipt for a settlement it reports), or it does not know the receipt's transaction (see below) |
 | `invalid` | reject | the receipt or your record is malformed |
+| `request_invalid` | reject | only with `--request` / `eip712`: no signed request (a v1 receipt), malformed, a digest that does not match, or signed by another key than your `vendorSigner` |
+| `request_mismatch` | reject | only with `--request` / `eip712`: a field the vendor signed differs from the payment on chain (`field` names it) |
 
 Every result also says `conclusive` (false exactly for `retry`). A reject always rests on evidence: a difference with your record, or a fact the node reports. A `retry` means the node gave none; it is never a reason to reject, and when to check again is **your** policy (the check itself never loops).
 
@@ -448,7 +468,7 @@ Every result also says `conclusive` (false exactly for `retry`). A reject always
 
    - The expected output is `SETTLE (decision: settle)` followed by nine `ok` lines.
    - Edit one field of the expected file (the amount, the invoice id or the vault) and run it again: the result is `DIVERGENT`.
-   - Exit code: 0 settle, 2 reject, 3 retry (no evidence either way).
+   - Exit code: 0 settle, 2 reject, 3 retry (no evidence either way), 4 the signed request does not hold (`request_invalid`, `request_mismatch`; only with `--request`). The public receipt is version 1 (paid without a signed request), so `--request` rejects it (`invalid` when your record has no `vendorSigner`, `request_invalid` when it has one); `npm run demo:requests` shows a version 2 receipt settling with `--request` and failing on a tampered field.
 3. **Try the example** with `npm run ap:demo`.
    - **What it is:** a small accounts-payable system (`examples/accounts-payable/ap.mjs`) with two invoices in its own books (`books.json`). `AP-2026-0001` is the public invoice; `AP-2026-0002` was never paid.
    - **How it runs:** each step is a separate process, so every step is a restart. The state is one SQLite file, `examples/accounts-payable/.state/ap.sqlite`.
@@ -534,13 +554,15 @@ Every result also says `conclusive` (false exactly for `retry`). A reject always
 
 | | Before the challenge (AgentFi open source, Apache-2.0) | Built during the challenge (this package) |
 |---|---|---|
-| Spend rules | `evaluateUsdcSpend` (`packages/backend/src/services/policy/usdc-spend-policy.ts`): per-payment cap, daily limit, allowed recipients, allowed tokens, expiry. **Reused as is**, imported by `src/mandate.ts`. | The mandate (one vendor, its registered address, per-invoice and daily limits), its mapping to an AgentFi policy, the vendor identity check, plain-language refusals with "what to do" |
+| Spend rules | `evaluateUsdcSpend` (`packages/backend/src/services/policy/usdc-spend-policy.ts`): per-payment cap, daily limit, allowed recipients, allowed tokens, expiry. **No longer imported** (until Dec 2026 `src/mandate.ts` reused it; now nothing outside this package is imported). | The mandate (one vendor, its registered address, per-invoice and daily limits) and its own check (`judgeInvoice`: vendor, expiry, payee, per-invoice cap, daily limit, in base units), the vendor identity check, plain-language refusals with "what to do" |
 | Payments | x402 purchases of HTTP resources (EIP-3009 authorizations settled by the seller's facilitator), with a Postgres ledger and on-chain reconciliation of `transferWithAuthorization` | Direct ERC-20 invoice payment from the payer's own key; the write-ahead ledger; the reconciliation by transaction hash and nonce; receipts and `ops verify`; the lost-response handling and its tests; the `InvoiceMandate` vault and its Foundry tests; the confirmation rule; the preflight and the session; the read-only MCP tools; the verification page |
 | Not used here | the AgentFi API, worker, MCP server, Postgres/Redis, Turnkey/Safe wallets | — |
 
 The x402 ledger taught the vocabulary used here (money proven on-chain vs. reported, a block refused before anything is signed, "do not retry with a new id"), but its code is EIP-3009-specific and was not reused.
 
-**Dates, from the git history.** `evaluateUsdcSpend` was first committed on 8 Oct 2026 (`9d7e022`) and last changed on 14 Oct 2026 (`1179e10`); it and its one import (`policy-numbers.ts`, same folder) are pure functions with no package dependency. Everything in `packages/invoice-agent` was written for the challenge, from its first commit on 19 Nov 2026 (`f63ae87`) to 26 Nov 2026 (the resend simulation, `--probe-paid` and `erc8004/` are from 26 Nov). The public payment was made by commit `7382b7f`; its receipt was verified later by `0b71785` (paged log reads; no new payment).
+**Built during the challenge, Dec 2026:** signed payment requests (EIP-712, `src/request.ts`, `request:sign`, `demo:requests`), receipt version 2 with `receipt:check --request`, and the mandate check rewritten inside the package so no pre-challenge code is imported.
+
+**Dates, from the git history.** `evaluateUsdcSpend` (first committed on 8 Oct 2026, `9d7e022`) was imported by `src/mandate.ts` until Dec 2026; it was replaced by a check written in this package with the same rules for the fields the agent uses (the vault enforces the limits on chain anyway), so **no code written before the challenge is imported anymore**. Everything in `packages/invoice-agent` was written for the challenge, from its first commit on 19 Nov 2026 (`f63ae87`) to 26 Nov 2026 (the resend simulation, `--probe-paid` and `erc8004/` are from 26 Nov), plus the Dec 2026 additions above. The public payment was made by commit `7382b7f`; its receipt was verified later by `0b71785` (paged log reads; no new payment).
 
 **Official materials consulted.** The QDay Builder Challenge page (https://qday.io/builder-challenge) and its "Add QDay Aevum" wiki page (read 19 Nov: chain id, RPC, explorer, tUSD8 address and decimals, faucet; `src/config.ts` cites them), the public RPC itself (what `finalized` means there, read 19 Nov, [above](#when-the-operator-can-trust-the-receipt)), and the faucet. We read the official Aevum starter kit on 24 Nov. No reuse of its code was identified in the files and history examined.
 
@@ -559,7 +581,6 @@ Done on 2026-11-24, by the owner: the vault deployed, funded and mandated, and o
 | Node.js | ≥ 22.13 (`engines`; CI uses Node 22) | everything; `node:sqlite` for the ledger and its lock, and for the accounts-payable example's books |
 | `viem`, `@modelcontextprotocol/sdk` | `package.json` ranges, resolved in the **root** `package-lock.json` (npm workspaces: this package has no lockfile of its own) | chain reads and signing; the read-only MCP server |
 | `tsx`, `typescript`, `@types/node` | same | running `src/*.ts` directly, `npm run typecheck` |
-| `evaluateUsdcSpend` | `packages/backend/src/services/policy/` (imported by relative path from `src/mandate.ts`) | the spend rules; [provenance above](#agentfi-before-the-challenge-vs-built-for-the-challenge) |
 | Foundry (`anvil`, `forge`, `cast`) | CI: `foundry-toolchain` `stable` for this package's job, `nightly` for the contract job; developed locally with 1.7.1 | `anvil` for the demo and every test; `forge` for the contract tests and the build; `cast` only for the manual checks above |
 | forge-std | git submodule `packages/contracts/lib/forge-std`, pinned at `0844d7e` (v1.15.0), shared with the monorepo's own contracts (`contracts/foundry.toml`: `libs`, `remappings`) | contract tests and `script/InvoiceMandate.s.sol` only; `InvoiceMandate.sol` imports nothing |
 | solc | 0.8.24, `evm_version = shanghai`, optimizer 200 runs, no metadata hash (`contracts/foundry.toml`) | the vault and the local test token |
@@ -577,15 +598,15 @@ Runtime: [viem](https://github.com/wevm/viem) (MIT), [@modelcontextprotocol/sdk]
 The invoice's path through the code, in order:
 
 - `src/server.ts` the headless agent (HTTP `POST /invoices`; takes the ledger lock, checks the node's chain and the vault at start) → `src/invoice.ts` invoice shape, amounts, content hash
-- `src/payer.ts` the decision and the reconciliation (ledger first, then the mandate; sign → record → broadcast) → `src/mandate.ts` the operator's mandate and the verdict (uses AgentFi's evaluator)
+- `src/payer.ts` the decision and the reconciliation (ledger first, then the mandate; sign → record → broadcast) → `src/request.ts` the vendor's signed payment request (EIP-712), checked first when the mandate names `vendor.signer` → `src/mandate.ts` the operator's mandate and the verdict
 - `src/ledger.ts` the write-ahead ledger and its lock · `src/chain.ts` the gas rule, signing, broadcast, receipts, `Transfer` logs read in pages · `src/vault.ts` the vault call, its records and its refusals in plain language
 - `src/finality.ts` the confirmation rule (inclusion / finalized / depth, canonical check) · `src/config.ts` environment, guards and the Aevum profile
 - `src/inquiry.ts` "was it paid?" (shared by `ops verify`, `ops ask` and the MCP tool) · `src/ops.ts` the operator CLI · `src/mcp.ts` the read-only MCP server
-- `src/preflight.ts` the read-only checks · `src/session.ts` the rehearsal and the public session · `src/demo.ts` the scenario
+- `src/preflight.ts` the read-only checks · `src/session.ts` the rehearsal and the public session · `src/demo.ts` the scenario · `src/demo-requests.ts` the signed-requests scenario · `src/request-sign.ts` the vendor's signing CLI (`npm run request:sign`)
 - `src/mcp-fixture.ts`, `src/verify-fixture.ts` local synthetic worlds for the MCP server and the verification page · `src/generated/` ABI and bytecode (generated, see above)
 - `contracts/src/InvoiceMandate.sol` the on-chain vault · `contracts/src/LocalTestUSD8.sol` the local test token · `contracts/script/InvoiceMandate.s.sol` the owner's three transactions · `contracts/test/` the Foundry tests (`InvoiceMandateReview.t.sol`: the security review's adversarial cases; `InvoiceMandateScript.t.sol`: the script's guards; `AevumFork.t.sol`: opt-in, the real tUSD8 on a local fork)
 - `scripts/gen-token.mjs` writes or checks `src/generated/` · `scripts/aevum-fork-gas.mjs` the vault's gas on a local fork of Aevum (`npm run gas:aevum-fork`) · `scripts/aevum-fork-renewal.mjs` a mandate renewal and a second payment rehearsed on a local fork of the real vault (read-only toward Aevum)
-- `verify/` the read-only verification page (static, live at agentfi.cc/verify), with the resend simulation; `verify/receipt.js` the portable receipt and its check
+- `verify/` the read-only verification page (static, live at agentfi.cc/verify), with the resend simulation; `verify/receipt.js` the portable receipt and its check; `verify/request.js` the signed request in a receipt v2 and its check
 - `scripts/fetch-receipt.mjs`, `scripts/check-receipt.mjs` the receipt from the terminal (`npm run receipt:fetch`, `npm run receipt:check`) · `examples/accounts-payable/` the accounts-payable example (`ap.mjs`, `demo.mjs`, its `books.json`, the public receipt and its expected record)
 - `erc8004/` ERC-8004 ratings anchored in settled invoices (local, not deployed): `src/SettledInvoiceFeedback.sol` the adapter, `test/` its Foundry tests, `script/` a local end-to-end run and a read-only reader, `vendor/` the pinned reference registries and OpenZeppelin (see `vendor/PROVENANCE.md`)
 
@@ -594,4 +615,4 @@ Tests (`npm test` runs `test/*.test.ts`; each file starts its own Anvil on a fre
 - `test/lost-response.test.ts` the crash cases, refusals, conflict · `test/review-fixes.test.ts` races, the lock, RPC failures, nonce taken, re-judged refusal, operator resolve (from the independent review)
 - `test/finality.test.ts` the confirmation rule, reorgs before confirmation, inconsistent receipts, an unreadable finalized block · `test/config-guard.test.ts` keys, mandate, ledger binding, confirmation settings
 - `test/gas-ceiling.test.ts` the gas ceiling and the signed fields · `test/tip-cap.test.ts` the tip cap, against the Aevum reading of 2026-11-24 · `test/log-pages.test.ts` paged `eth_getLogs`, INCOMPLETE on a failed page
-- `test/vault.test.ts` the agent through the vault · `test/session-probe.test.ts` the session's `--probe-paid` step · `test/mcp.test.ts` the MCP server over stdio · `test/verify-page.test.ts` the verification page's logic and its resend simulation · `test/receipt.test.ts` the portable receipt, its check, the CLI scripts and the accounts-payable example on Anvil · `test/fixtures/` helpers (the lock holder, a free port)
+- `test/vault.test.ts` the agent through the vault · `test/session-probe.test.ts` the session's `--probe-paid` step · `test/mcp.test.ts` the MCP server over stdio · `test/verify-page.test.ts` the verification page's logic and its resend simulation · `test/receipt.test.ts` the portable receipt, its check, the CLI scripts and the accounts-payable example on Anvil · `test/signed-request.test.ts` signed requests on both paths (refusals, resend, crash recovery, a signer added between attempts, the unsigned path) · `test/receipt-request.test.ts` receipt v2 and `--request` · `test/mandate.test.ts` the mandate check · `test/fixtures/` helpers (the lock holder, a free port)
