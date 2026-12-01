@@ -6,6 +6,7 @@ export const REQUEST_FORMAT: 'agentfi.payment-request';
 export const REQUEST_DOMAIN_NAME: string;
 export const REQUEST_DOMAIN_VERSION: string;
 export const PAYMENT_REQUEST_TYPES: { PaymentRequest: { name: string; type: string }[] };
+export function signatureProblem(sig: unknown): string | undefined;
 export function requestProblems(q: unknown): string[];
 export function receiptRequest(accepted: { digest: string; signature: string; signed: { domain: ReceiptRequest['domain']; message: ReceiptRequest['message'] } }): ReceiptRequest;
 export function invoiceContentHash(id: string, vendorId: string, payTo: string, units: string): Promise<string>;

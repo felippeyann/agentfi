@@ -19,6 +19,22 @@ export const PAYMENT_REQUEST_TYPES = {
   ],
 };
 
+const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+
+/**
+ * The one signature form accepted, as in src/request.ts signatureProblem: 65 bytes r ‖ s ‖ v, v 27 or 28,
+ * 1 ≤ r < n, 1 ≤ s ≤ n/2 (low s). A high-s signature (the malleated twin of a valid one), v 0/1, or the 64-byte
+ * EIP-2098 form is refused. Returns what is wrong, or undefined.
+ */
+export function signatureProblem(sig) {
+  if (typeof sig !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(sig)) return '65 bytes r‖s‖v, 0x-hex';
+  const r = BigInt('0x' + sig.slice(2, 66)), s = BigInt('0x' + sig.slice(66, 130)), v = parseInt(sig.slice(130, 132), 16);
+  if (v !== 27 && v !== 28) return `v must be 27 or 28, not ${v}`;
+  if (r === 0n || r >= SECP256K1_N) return 'r is out of range';
+  if (s === 0n || s > SECP256K1_N / 2n) return 's must be in the lower half of the curve order (a high-s signature is the malleated twin of a valid one)';
+  return undefined;
+}
+
 const lower = (a) => String(a).toLowerCase();
 const isAddr = (a) => typeof a === 'string' && /^0x[0-9a-fA-F]{40}$/.test(a);
 const isHash = (h) => typeof h === 'string' && /^0x[0-9a-fA-F]{64}$/.test(h);
@@ -28,7 +44,7 @@ export function requestProblems(q) {
   const p = [];
   if (!q || typeof q !== 'object') return ['request (an object)'];
   if (!isHash(q.digest)) p.push('request.digest');
-  if (typeof q.signature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(q.signature)) p.push('request.signature');
+  if (signatureProblem(q.signature)) p.push('request.signature');
   const d = q.domain ?? {}, m = q.message ?? {};
   if (d.name !== REQUEST_DOMAIN_NAME || d.version !== REQUEST_DOMAIN_VERSION) p.push('request.domain name/version');
   if (!Number.isSafeInteger(d.chainId) || d.chainId <= 0) p.push('request.domain.chainId');
@@ -72,7 +88,10 @@ export async function checkSignedRequest({ receipt, verdict: v, expected, eip712
   if (receipt.version !== 2 || !receipt.request) return no('request_invalid', 'request', 'the receipt carries no signed payment request (a version 1 receipt, or a payment made without one)');
   const q = receipt.request;
   const shape = requestProblems(q);
-  if (shape.length) return no('request_invalid', shape[0], `the receipt's signed request is malformed: ${shape.join(', ')}`);
+  if (shape.length) {
+    const sig = shape.includes('request.signature') ? ` (signature: ${signatureProblem(q.signature)})` : '';
+    return no('request_invalid', shape[0], `the receipt's signed request is malformed: ${shape.join(', ')}${sig}`);
+  }
   let digest, signer;
   try {
     digest = eip712.hashTypedData(typed(q));

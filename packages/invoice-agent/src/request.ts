@@ -92,11 +92,33 @@ export async function signRequest(vendorKey: Hex, domain: RequestDomain, message
 
 /** Who signed it (the address the signature recovers to). Throws RequestError on a signature that recovers to nobody. */
 export async function requestSigner(r: Pick<SignedRequest, 'domain' | 'message' | 'signature'>): Promise<string> {
+  const problem = signatureProblem(r.signature);
+  if (problem) throw new RequestError(`the signature is not in the canonical form: ${problem}`);
   try {
     return getAddress(await recoverTypedDataAddress({ ...typed(r), signature: r.signature as Hex }));
   } catch (e) {
     throw new RequestError(`the signature does not recover to an address (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`);
   }
+}
+
+/** secp256k1's group order n (and n/2, the bound for a canonical s). */
+const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const HALF_N = SECP256K1_N / 2n;
+
+/**
+ * The one signature form accepted (here and in verify/request.js): 65 bytes r ‖ s ‖ v, 0x-hex, with v 27 or 28 and
+ * 1 ≤ s ≤ n/2 (low s, as EIP-2 and OpenZeppelin's ECDSA require), 1 ≤ r < n. A high-s signature is the "malleated"
+ * twin of a valid one (same signer, other bytes); v 0/1 and the 64-byte EIP-2098 form are other spellings of the same
+ * signature. Accepting only this form keeps one signature, one byte string per request. viem, ethers and
+ * `cast wallet sign` produce it. Returns what is wrong, or undefined.
+ */
+export function signatureProblem(sig: unknown): string | undefined {
+  if (typeof sig !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(sig)) return '65 bytes r‖s‖v, 0x-hex';
+  const r = BigInt(`0x${sig.slice(2, 66)}`), s = BigInt(`0x${sig.slice(66, 130)}`), v = parseInt(sig.slice(130, 132), 16);
+  if (v !== 27 && v !== 28) return `v must be 27 or 28, not ${v}`;
+  if (r === 0n || r >= SECP256K1_N) return 'r is out of range';
+  if (s === 0n || s > HALF_N) return 's must be in the lower half of the curve order (a high-s signature is the malleated twin of a valid one)';
+  return undefined;
 }
 
 const HASH32 = /^0x[0-9a-fA-F]{64}$/;
@@ -118,7 +140,8 @@ export function parseRequest(raw: unknown): SignedRequest {
   for (const k of ['payTo', 'token'] as const) if (typeof msg[k] !== 'string' || !isAddress(msg[k], { strict: false })) bad(`message.${k} (an address)`);
   if (typeof msg.amount !== 'string' || !/^(0|[1-9][0-9]{0,76})$/.test(msg.amount)) bad('message.amount (base units, a decimal string)');
   if (typeof msg.expiresAt !== 'string' || !/^(0|[1-9][0-9]{0,18})$/.test(msg.expiresAt) || BigInt(msg.expiresAt) >= 2n ** 64n) bad('message.expiresAt (unix seconds, a decimal string)');
-  if (typeof o['signature'] !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(o['signature'])) bad('signature (65 bytes, 0x-hex)');
+  const sigProblem = signatureProblem(o['signature']);
+  if (sigProblem) bad(`signature (${sigProblem})`);
   return {
     format: REQUEST_FORMAT, version: REQUEST_VERSION,
     domain: { name: d.name, version: d.version, chainId: d.chainId, verifyingContract: getAddress(d.verifyingContract) },
