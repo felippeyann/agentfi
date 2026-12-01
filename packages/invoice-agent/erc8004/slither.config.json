@@ -1,0 +1,6 @@
+{
+  "filter_paths": "vendor/|lib/|test/|script/",
+  "exclude_dependencies": true,
+  "detectors_to_exclude": "unused-return,reentrancy-benign,reentrancy-events,missing-zero-check",
+  "fail_on": "low"
+}
