@@ -25,7 +25,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { makeChain, nonces, transfersFrom, type ChainConfig } from './chain.js';
 import { INVOICE_MANDATE_ABI, INVOICE_MANDATE_BYTECODE } from './generated/invoice-mandate.js';
 import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from './generated/local-test-usd8.js';
-import { foundryBin } from './local-tools.js';
+import { assertPortsFree, foundryBin } from './local-tools.js';
 import { saveMandate, type Mandate } from './mandate.js';
 import { vendorKey } from './vault.js';
 
@@ -138,7 +138,12 @@ async function main() {
   writeFileSync(transcript, '');
   out(`AgentFi × QDay — signed payment requests (LOCAL: Anvil chain ${CHAIN_ID}, LOCAL TEST token, InvoiceMandate vault, demo data)`);
   out(`Working dir: ${dir}`);
-  const anvil = spawn(foundryBin('anvil'),['--port', String(ANVIL_PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
+  // Its OWN chain and agent: never deploy onto, or talk to, something already listening on these ports.
+  await assertPortsFree([
+    { port: ANVIL_PORT, what: 'the demo\'s Anvil', env: 'DEMO_ANVIL_PORT (or --anvil-port)' },
+    { port: AGENT_PORT, what: 'the demo\'s agent', env: 'DEMO_AGENT_PORT (or --agent-port)' },
+  ]);
+  const anvil = spawn(foundryBin('anvil'), ['--port', String(ANVIL_PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
   children.push(anvil);
   await waitFor(async () => (await rpc('eth_chainId')) !== undefined, 'anvil');
 

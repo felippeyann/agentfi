@@ -33,7 +33,7 @@ import { balanceOf, makeChain, transfersFrom, type ChainConfig } from './chain.j
 import { INVOICE_MANDATE_ABI, INVOICE_MANDATE_BYTECODE } from './generated/invoice-mandate.js';
 import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from './generated/local-test-usd8.js';
 import { formatUnits6 } from './invoice.js';
-import { foundryBin } from './local-tools.js';
+import { assertPortsFree, foundryBin } from './local-tools.js';
 import { saveMandate, type Mandate } from './mandate.js';
 import { vaultErrorOf, vendorKey } from './vault.js';
 
@@ -141,7 +141,13 @@ async function main() {
   writeFileSync(transcript, '');
   out(`AgentFi × QDay — invoice payment demo${VAULT_MODE ? " through the InvoiceMandate vault" : ""} (LOCAL: Anvil chain ${CHAIN_ID}, LOCAL TEST token, demo data)`);
   out(`Working dir: ${dir}`);
-  const anvil = spawn(foundryBin('anvil'),['--port', String(ANVIL_PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
+  // Its OWN chain and agent: never deploy onto, or talk to, something already listening on these ports.
+  await assertPortsFree([
+    { port: ANVIL_PORT, what: 'the demo\'s Anvil', env: 'DEMO_ANVIL_PORT' },
+    { port: AGENT_PORT, what: 'the demo\'s agent', env: 'DEMO_AGENT_PORT' },
+    { port: AGENT_PORT + 1, what: 'the second agent that must refuse to start (DEMO_AGENT_PORT + 1)', env: 'DEMO_AGENT_PORT' },
+  ]);
+  const anvil = spawn(foundryBin('anvil'), ['--port', String(ANVIL_PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
   children.push(anvil);
   await waitFor(async () => (await rpc('eth_chainId')) !== undefined, 'anvil');
 
