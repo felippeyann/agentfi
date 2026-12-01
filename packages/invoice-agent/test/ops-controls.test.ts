@@ -57,7 +57,7 @@ describe('ops controls: the plan printed for the operator (no chain)', () => {
     const p = planOperatorAction({ kind: 'pause' }, sample(), AEVUM);
     assert.equal(p.verdict, 'sign');
     assert.equal(p.forge[1], `forge script script/InvoiceMandate.s.sol --sig 'pause(address)' '${sample().vault}' --rpc-url aevum --account 'qday-operator' --broadcast`);
-    assert.equal(p.cast, `cast send '${sample().vault}' 'pause()' --rpc-url 'https://rpc-test.qday.info' --account 'qday-operator'`);
+    assert.equal(p.cast, `cast send '${sample().vault}' 'pause()' --rpc-url 'https://rpc-test.qday.info' --chain '44005' --account 'qday-operator'`);
     const r = planOperatorAction({ kind: 'revoke' }, sample(), AEVUM);
     assert.match(r.forge[1]!, /--sig 'revokeAgent\(address\)'/);
     assert.match(r.cast, /'revokeAgent\(\)'/);
@@ -176,8 +176,8 @@ describe('ops controls on a local vault: print → the operator signs → ops st
       const mandate: Mandate = { chainId: CHAIN_ID, token, payer: address, vendor: { id: 'acme', name: 'Acme', address: VENDOR }, vault, maxPerInvoice: '10', maxPerDay: '50', expiresAt: null, approvedBy: 'test', approvedAt: new Date().toISOString() };
       return new InvoicePayer({ ledger: new Ledger(join(mkdtempSync(join(tmpdir(), 'invoice-agent-ops-')), 'ledger.sqlite')), chain: cfg, mandate, payerKey: key, receiptTimeoutMs: 5_000 });
     };
-    const flags = ['--vault', vault, '--rpc', RPC, '--account', 'test-operator'];
-    const status = async () => (await ops('status', '--vault', vault, '--rpc', RPC)).text;
+    const flags = ['--vault', vault, '--rpc', RPC, '--chain-id', String(CHAIN_ID), '--account', 'test-operator'];
+    const status = async () => (await ops('status', '--vault', vault, '--rpc', RPC, '--chain-id', String(CHAIN_ID))).text;
 
     let s = await status();
     assert.match(s, new RegExp(`agent +${AGENT}`));
@@ -190,6 +190,10 @@ describe('ops controls on a local vault: print → the operator signs → ops st
     assert.equal(pause.code, 0, pause.text);
     assert.match(pause.text, /forge script script\/InvoiceMandate\.s\.sol --sig 'pause\(address\)' .* --account 'test-operator' --broadcast/);
     assert.match(pause.text, /EXPECTED_CHAIN_ID='31337' TUSD8='0x/, 'off Aevum, the script is told which chain and token to accept');
+    const stdout = pause.text.split('\n').filter((l) => !/ExperimentalWarning|--trace-warnings/.test(l));
+    assert.match(stdout[0]!, /^ON CHAIN 31337: every line below is for this chain only/, 'the chain first, prominently');
+    assert.match(pause.text, /cast send .* --chain '31337' --account 'test-operator'/, 'cast refuses another chain itself');
+    assert.ok(pause.text.includes(`npm run ops -- status --vault ${vault} --rpc '${RPC}' --chain-id 31337`), 'the confirmation carries the same chain anchor');
     await runCast(pause.text);
     s = await status();
     assert.match(s, /paused +YES/);
@@ -245,11 +249,33 @@ describe('ops controls on a local vault: print → the operator signs → ops st
   });
 
   it('refuses without a vault, and on an address with no contract', async () => {
-    const none = await ops('pause', '--rpc', RPC);
+    const none = await ops('pause', '--rpc', RPC, '--chain-id', String(CHAIN_ID));
     assert.equal(none.code, 1);
     assert.match(none.text, /no vault/);
-    const empty = await ops('status', '--vault', VENDOR, '--rpc', RPC);
+    const empty = await ops('status', '--vault', VENDOR, '--rpc', RPC, '--chain-id', String(CHAIN_ID));
     assert.equal(empty.code, 1);
     assert.match(empty.text, /no contract at/);
+  });
+
+  it('the chain is the operator\'s word, never the node\'s: no --chain-id expects 44005; a mismatch, --network aevum on another node, or an unsafe URL refuse before printing', async () => {
+    const plain = await ops('pause', '--vault', VENDOR, '--rpc', RPC, '--account', 'test-operator');
+    assert.equal(plain.code, 1);
+    assert.match(plain.text, /REFUSED: the node at .* serves chain 31337, but this command expects chain 44005 \(QDay Aevum testnet\) \(from the default/);
+    assert.doesNotMatch(plain.text, /cast send|forge script/, 'nothing to sign is printed');
+    const wrong = await ops('status', '--vault', VENDOR, '--rpc', RPC, '--chain-id', '1');
+    assert.equal(wrong.code, 1);
+    assert.match(wrong.text, /serves chain 31337, but this command expects chain 1 \(from --chain-id 1\)/);
+    const aevum = await ops('revoke', '--vault', VENDOR, '--rpc', RPC, '--network', 'aevum', '--account', 'test-operator');
+    assert.equal(aevum.code, 1);
+    assert.match(aevum.text, /expects chain 44005 .*from --network aevum/);
+    const both = await ops('status', '--vault', VENDOR, '--rpc', RPC, '--network', 'aevum', '--chain-id', '31337');
+    assert.equal(both.code, 1);
+    assert.match(both.text, /pass one of them/);
+    const bad = await ops('status', '--vault', VENDOR, '--rpc', `${RPC}/$(id)`, '--chain-id', String(CHAIN_ID));
+    assert.equal(bad.code, 1);
+    assert.match(bad.text, /has characters that are not printed into a command/);
+    const junk = await ops('status', '--vault', VENDOR, '--rpc', RPC, '--chain-id', '0x7a69');
+    assert.equal(junk.code, 1);
+    assert.match(junk.text, /--chain-id must be a whole number/);
   });
 });

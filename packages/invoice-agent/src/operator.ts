@@ -91,8 +91,20 @@ function argText(a: Arg): string {
     }
     return a.vendorId;
   }
-  if (!/^https?:\/\/[A-Za-z0-9.\-:[\]_~/%?=&+@]+$/.test(a.url)) throw new UnsafeArgument(`the RPC URL ${JSON.stringify(printable(a.url))} has characters that are not printed into a command`);
+  const problem = rpcUrlProblem(a.url);
+  if (problem) throw new UnsafeArgument(problem);
   return a.url;
+}
+
+/** An RPC URL that may be printed into a shell command (http(s), no shell metacharacters); else what is wrong. */
+export function rpcUrlProblem(url: string): string | undefined {
+  if (!/^https?:\/\/[A-Za-z0-9.\-:[\]_~/%?=&+@]+$/.test(url)) return `the RPC URL ${JSON.stringify(printable(url))} has characters that are not printed into a command`;
+  return undefined;
+}
+
+/** How a chain is named to the operator: "chain 44005 (QDay Aevum testnet)". */
+export function chainLabel(chainId: number): string {
+  return `chain ${chainId}${chainId === AEVUM ? ' (QDay Aevum testnet)' : ''}`;
 }
 
 export function planOperatorAction(action: OperatorAction, on: OnChainMandate, t: OperatorTarget): OperatorPlan {
@@ -117,7 +129,9 @@ function plan(action: OperatorAction, on: OnChainMandate, t: OperatorTarget, ref
     const base = `${envPrefix}forge script script/InvoiceMandate.s.sol --sig ${shellQuote(sig)} ${args.map(q).join(' ')} --rpc-url ${rpc} --account ${account}`;
     return [`${base}    # simulate`, `${base} --broadcast`];
   };
-  const cast = (sig: string, args: Arg[] = []) => `cast send ${q(v)} ${shellQuote(sig)}${args.length ? ` ${args.map(q).join(' ')}` : ''} --rpc-url ${q({ url: t.rpcUrl })} --account ${account}`;
+  // --chain: cast refuses to sign if the node at --rpc-url serves another chain (the id the operator asked for, checked
+  // against the node's eth_chainId before anything is printed).
+  const cast = (sig: string, args: Arg[] = []) => `cast send ${q(v)} ${shellQuote(sig)}${args.length ? ` ${args.map(q).join(' ')}` : ''} --rpc-url ${q({ url: t.rpcUrl })} --chain ${q({ uint: t.chainId })} --account ${account}`;
   const notes: string[] = [];
   const noop = (title: string, why: string): OperatorPlan => ({ verdict: 'noop', title, forge: [], cast: '', expect: '', notes: [why] });
 
@@ -204,7 +218,10 @@ export function describeVault(on: OnChainMandate, chainId: number): string[] {
 
 /** The plan as printed by `ops <command>`. */
 export function renderPlan(p: OperatorPlan, on: OnChainMandate, t: OperatorTarget, statusCmd: string): string[] {
-  const lines = [`${p.verdict === 'sign' ? 'To ' : ''}${p.title}${p.verdict === 'sign' ? ':' : ''}`];
+  const lines = [
+    `ON ${chainLabel(t.chainId).toUpperCase()}: every line below is for this chain only (the node answered eth_chainId ${t.chainId}).`,
+    `${p.verdict === 'sign' ? 'To ' : ''}${p.title}${p.verdict === 'sign' ? ':' : ''}`,
+  ];
   if (p.verdict !== 'sign') {
     for (const n of p.notes) lines.push(`  ${p.verdict === 'refused' ? 'REFUSED: ' : ''}${n}`);
     return lines;

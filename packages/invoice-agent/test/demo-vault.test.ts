@@ -41,7 +41,7 @@ it('demo:vault: pause, then revoke in one transaction (vault:NotAgent), then a n
   assert.match(text, /OK: every invariant held\./);
   assert.doesNotMatch(text, /INVARIANT BROKEN/);
   assert.match(text, /10\. Instant revocation/);
-  assert.match(text, /\$ npm run ops -- revoke --account qday-operator[\s\S]*cast send '0x[0-9a-fA-F]{40}' 'revokeAgent\(\)'/);
+  assert.match(text, /\$ npm run ops -- revoke --chain-id 31337 --account qday-operator\n\s+ON CHAIN 31337:[\s\S]*cast send '0x[0-9a-fA-F]{40}' 'revokeAgent\(\)' --rpc-url '[^']+' --chain '31337'/);
   assert.match(text, /from the revoked agent[^\n]*→ REFUSED\n\s+reason: The operator has revoked this agent's key/);
   assert.match(text, /✓ refused by the chain itself \(vault:NotAgent\): the revoked key signed and sent nothing/);
   assert.match(text, /agent +NONE \(revoked: no key can pay\)/);

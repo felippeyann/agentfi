@@ -313,7 +313,7 @@ async function main() {
     out('\n10. Instant revocation: the operator revokes the agent key in ONE transaction (and lifts the pause, so only the revocation is at work).');
     out("  What the operator runs: `ops revoke` reads the vault and prints the transaction; it never signs and never reads a key.");
     out("  On Aevum the owner signs it with its own keystore (--account); here the demo signs the same call with Anvil's deployer key.");
-    await showOps('revoke', '--account', 'qday-operator');
+    check((await showOps('revoke', '--chain-id', String(CHAIN_ID), '--account', 'qday-operator')).code === 0, 'ops revoke printed the transaction (for chain 31337, checked against the node)');
     const revoked = await wait(await deployer.writeContract({ address: vault, abi: INVOICE_MANDATE_ABI, functionName: 'revokeAgent' }));
     await wait(await deployer.writeContract({ address: vault, abi: INVOICE_MANDATE_ABI, functionName: 'unpause' }));
     out(`  revokeAgent() mined in block ${revoked.blockNumber} (${revoked.gasUsed} gas); unpause() mined after it.`);
@@ -324,11 +324,11 @@ async function main() {
       'refused by the chain itself (vault:NotAgent): the revoked key signed and sent nothing');
     check((await transfersFrom(cfg, SOURCE)).length === 4, 'nothing moved (still 4 transfers from the vault)');
     out('  Anyone can confirm it on-chain, without a key (on Aevum also on agentfi.cc/verify: the mandate block shows the agent and "paused"):');
-    await showOps('status', '--vault', vault, '--rpc', RPC);
+    await showOps('status', '--vault', vault, '--rpc', RPC, '--chain-id', String(CHAIN_ID));
 
     out('\n11. The operator names a NEW agent key (setMandate: same vendor, payee and limits). The revoked key stays revoked.');
     const NEW_AGENT = addr(KEYS.newAgent);
-    await showOps('restore', '--agent', NEW_AGENT, '--days', '30', '--account', 'qday-operator');
+    check((await showOps('restore', '--agent', NEW_AGENT, '--days', '30', '--chain-id', String(CHAIN_ID), '--account', 'qday-operator')).code === 0, 'ops restore printed the transaction');
     const restoredAt = (await pub.getBlock()).timestamp;
     await wait(await deployer.writeContract({
       address: vault, abi: INVOICE_MANDATE_ABI, functionName: 'setMandate', args: [NEW_AGENT, vendorKey('acme'), VENDOR, 10_000_000, 50_000_000, Number(restoredAt + 30n * 86_400n)],

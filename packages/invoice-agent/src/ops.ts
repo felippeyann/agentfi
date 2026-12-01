@@ -14,12 +14,14 @@
  *
  * Operator controls on the vault (read the vault, PRINT the transaction for the operator to sign with its own key:
  * `forge script … --account <name>` or `cast send … --account <name>`; these commands never sign and never read a key):
- *   npm run ops -- status --vault 0x… [--rpc URL | --network aevum]   the vault alone (no mandate file, no ledger):
- *                                    agent, paused, vendor, limits, expiry, spent today, balance, can the agent pay now
+ *   npm run ops -- status --vault 0x… [--network aevum | --rpc URL --chain-id N]   the vault alone (no mandate file, no
+ *                                    ledger): agent, paused, vendor, limits, expiry, spent today, balance, can the agent pay now
  *   npm run ops -- pause | unpause | revoke [--account NAME]
  *   npm run ops -- restore --agent 0x… [--days 7] [--account NAME]   setMandate naming an agent again (same vendor, limits)
  *   npm run ops -- withdraw <amount|all> [--to 0x…] [--account NAME]   (to the operator, or withdrawTo)
- *   each takes --vault / --rpc / --network aevum, or falls back to INVOICE_RPC_URL and the mandate file's vault.
+ *   each takes --vault / --rpc / --network aevum / --chain-id N, or falls back to INVOICE_RPC_URL and the mandate file's
+ *   vault. The chain is the operator's word, never the node's: --network aevum (44005), or --chain-id N, else 44005; the
+ *   node's eth_chainId must match it or the command refuses. Every printed `cast send` line carries `--chain <id>`.
  *
  * Environment: INVOICE_RPC_URL, INVOICE_MANDATE, INVOICE_LEDGER (as the agent).
  */
@@ -32,7 +34,7 @@ import { formatUnits6 } from './invoice.js';
 import { Ledger } from './ledger.js';
 import { loadMandate, saveMandate } from './mandate.js';
 import { inquireInvoice, verifyInvoice } from './inquiry.js';
-import { blockers, describeVault, parseAmount, planOperatorAction, printable, renderPlan, shellQuote, type OperatorAction } from './operator.js';
+import { blockers, chainLabel, describeVault, parseAmount, planOperatorAction, printable, renderPlan, rpcUrlProblem, shellQuote, type OperatorAction } from './operator.js';
 import { InvoicePayer } from './payer.js';
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -66,7 +68,7 @@ async function main(): Promise<number> {
     return 0;
   }
 
-  if (OPERATOR_COMMANDS.has(cmd!) || (cmd === 'status' && (flag('vault') || flag('rpc') || flag('network')))) {
+  if (OPERATOR_COMMANDS.has(cmd!) || (cmd === 'status' && (flag('vault') || flag('rpc') || flag('network') || flag('chain-id')))) {
     // Read-only too: the operator signs elsewhere, with its own key; no agent key is needed or kept.
     delete process.env['INVOICE_PAYER_KEY'];
     return operatorCommand();
@@ -195,30 +197,57 @@ async function main(): Promise<number> {
     return 0;
   }
 
-  console.log('usage: npm run ops -- <mandate …|status [--vault 0x… --rpc URL]|verify <invoiceId>|reconcile [<invoiceId>]|ask <invoiceId>|resolve <invoiceId> --not-paid --by NAME --note TEXT|pause|unpause|revoke|restore --agent 0x… [--days N]|withdraw <amount|all> [--to 0x…]>');
+  console.log('usage: npm run ops -- <mandate …|status [--vault 0x… --network aevum | --rpc URL --chain-id N]|verify <invoiceId>|reconcile [<invoiceId>]|ask <invoiceId>|resolve <invoiceId> --not-paid --by NAME --note TEXT|pause|unpause|revoke|restore --agent 0x… [--days N]|withdraw <amount|all> [--to 0x…]>');
   return 2;
 }
 
 const OPERATOR_COMMANDS = new Set(['pause', 'unpause', 'revoke', 'restore', 'withdraw']);
 
-/** The vault and the node: --vault / --rpc / --network aevum, else INVOICE_RPC_URL and the mandate file's vault. */
+const AEVUM = 44005;
+
+/**
+ * The chain the operator means, never taken from the node: `--network aevum` (44005), or `--chain-id N`; neither →
+ * 44005 (the deployed vault's chain). The node's eth_chainId must equal it, or nothing is read or printed: a URL
+ * pointed at another chain (a typo, a fork, a hostile node) cannot steer the printed transaction there.
+ */
+function expectedChain(): { chainId: number; how: string } {
+  const network = flag('network');
+  if (network !== undefined && network !== 'aevum') throw new Error('--network: only aevum is known (for another chain pass --rpc URL --chain-id N)');
+  const raw = flag('chain-id');
+  if (raw !== undefined) {
+    if (!/^[1-9][0-9]{0,15}$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error(`--chain-id must be a whole number above 0; got ${JSON.stringify(printable(raw))}`);
+    const id = Number(raw);
+    if (network && id !== AEVUM) throw new Error(`--network aevum is chain ${AEVUM}, but --chain-id says ${id}: pass one of them`);
+    return { chainId: id, how: `--chain-id ${id}` };
+  }
+  return network ? { chainId: AEVUM, how: '--network aevum' } : { chainId: AEVUM, how: `the default (${AEVUM}, QDay Aevum testnet; pass --chain-id N for another chain)` };
+}
+
+/** The vault and the node: --vault / --rpc / --network aevum / --chain-id, else INVOICE_RPC_URL and the mandate file's vault. */
 async function vaultTarget(): Promise<{ cfg: ChainConfig; rpcFlags: string }> {
   const network = flag('network');
-  if (network && network !== 'aevum') throw new Error('--network: only aevum is known');
+  const want = expectedChain();
   const mandatePath = process.env['INVOICE_MANDATE']?.trim();
   const mandate = mandatePath ? loadMandate(mandatePath) : undefined;
-  const rpcUrl = flag('rpc') ?? (network ? KNOWN_NETWORKS[44005]!.rpcUrl : undefined) ?? process.env['INVOICE_RPC_URL']?.trim();
+  const rpcUrl = flag('rpc') ?? (network ? KNOWN_NETWORKS[AEVUM]!.rpcUrl : undefined) ?? process.env['INVOICE_RPC_URL']?.trim();
   const vault = flag('vault') ?? mandate?.vault;
   if (!rpcUrl) throw new Error('no node: pass --rpc URL (or --network aevum), or set INVOICE_RPC_URL');
+  // Checked before it is used or quoted into the status command printed below.
+  const urlProblem = rpcUrlProblem(rpcUrl);
+  if (urlProblem) throw new Error(urlProblem);
   if (!vault || !isAddress(vault)) throw new Error('no vault: pass --vault 0x… (or set INVOICE_MANDATE to a mandate file that names one)');
   const probe: ChainConfig = { rpcUrl, chainId: 0, token: '0x0000000000000000000000000000000000000000' };
   const chainId = await publicClientFor(probe).getChainId();
-  if (network && chainId !== 44005) throw new Error(`--network aevum, but the node at ${rpcUrl} serves chain ${chainId}`);
+  if (chainId !== want.chainId) {
+    throw new Error(`REFUSED: the node at ${rpcUrl} serves chain ${chainId}, but this command expects ${chainLabel(want.chainId)} (from ${want.how}). Nothing was read from the vault and nothing is printed to sign. Check the URL; if you really mean chain ${chainId}, say so with --chain-id ${chainId}.`);
+  }
   if (mandate && !flag('vault') && mandate.chainId !== chainId) throw new Error(`the node at ${rpcUrl} serves chain ${chainId}, but the mandate is for chain ${mandate.chainId}`);
   const cfg: ChainConfig = { rpcUrl, chainId, token: mandate?.token ?? probe.token, vault: getAddress(vault) };
   const code = await publicClientFor(cfg).getCode({ address: getAddress(vault) });
   if (!code || code === '0x') throw new Error(`no contract at ${vault} on chain ${chainId}`);
-  return { cfg, rpcFlags: network ? '--network aevum' : `--rpc ${shellQuote(rpcUrl)}` };
+  // The status line printed for the confirmation carries the same chain anchor as this command.
+  const anchor = network ? '--network aevum' : `--chain-id ${chainId}`;
+  return { cfg, rpcFlags: flag('rpc') !== undefined || !network ? `--rpc ${shellQuote(rpcUrl)} ${anchor}` : anchor };
 }
 
 async function operatorCommand(): Promise<number> {
@@ -240,8 +269,10 @@ async function operatorCommand(): Promise<number> {
   } else action = { kind: cmd as 'pause' | 'unpause' | 'revoke' };
   const t = { chainId: cfg.chainId, rpcUrl: cfg.rpcUrl, account: flag('account') ?? 'qday-operator' };
   const plan = planOperatorAction(action, on, t);
+  const [chainHeader, ...lines] = renderPlan(plan, on, t, statusCmd);
+  console.log(chainHeader); // first: the chain every printed line is for
   console.log(describeVault(on, cfg.chainId).slice(0, 4).join('\n'));
-  for (const l of renderPlan(plan, on, t, statusCmd)) console.log(l);
+  for (const l of lines) console.log(l);
   return plan.verdict === 'refused' ? 1 : 0;
 }
 
