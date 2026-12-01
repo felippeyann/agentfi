@@ -123,7 +123,9 @@ export class InvoicePayer {
     const existing = ledger.get(inv.id);
     // Signed requests, before anything else (no ledger row is written on a refusal: the invoice number stays payable).
     // On a resend of an invoice already signed or paid, an EXPIRED request still gets the original answer: nothing new
-    // is signed for it (the reconciliation only re-sends the bytes signed while the request was valid).
+    // is signed for it (the reconciliation only re-sends the bytes signed while the request was valid). checkRequest
+    // reports `request:expired` only after the domain, the signer and every signed field matched THIS invoice, so the
+    // exception never lets a request signed for another invoice through.
     if (this.o.mandate.vendor.signer) {
       const v = await checkRequest(this.o.mandate, inv, request);
       const alreadySigned = existing !== undefined && existing.status !== 'refused' && existing.invoice_hash === hash;

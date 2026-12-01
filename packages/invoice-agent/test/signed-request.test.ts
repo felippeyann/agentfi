@@ -186,6 +186,19 @@ for (const path of ['direct', 'vault'] as const) {
       const late = invoice('INV-E2', '2');
       assert.equal(refusal(await w.proc().submit(late, await w.sign(late, { expiresIn: -1 }))).rule, 'request:expired');
     });
+
+    it('the resend exception is only for a request of THAT invoice: an expired request of INV-1 with INV-2 (already paid) is refused as a mismatch', async () => {
+      const w = await world({ vault: path === 'vault' });
+      const one = invoice('INV-X1', '2'), two = invoice('INV-X2', '2');
+      const reqOne = await w.sign(one, { expiresIn: 2 });
+      assert.equal((await w.proc().submit(one, reqOne)).outcome, 'paid');
+      assert.equal((await w.proc().submit(two, await w.sign(two))).outcome, 'paid');
+      await new Promise((r) => setTimeout(r, 2_500));
+      const r = refusal(await w.proc().submit(two, reqOne));
+      assert.equal(r.rule, 'request:mismatch', 'not request:expired: the expired request was signed for INV-X1');
+      assert.match(r.reason, /invoiceId/);
+      assert.equal((await w.sent()).length, 2, 'nothing new');
+    });
   });
 }
 

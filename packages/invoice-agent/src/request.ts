@@ -13,7 +13,8 @@
  *
  * Refused, with nothing signed and no ledger row (so the invoice number stays payable): no request, a malformed one,
  * another chain or vault, a signer other than the mandate's `vendor.signer` (a forged request, or a field changed
- * after signing), an expired request, or any signed field that differs from the invoice.
+ * after signing), any signed field that differs from the invoice, or an expired request (checked last: an expired
+ * request is always one signed by the vendor for exactly this invoice).
  *
  * What it does NOT stop: the vault contract does not verify the vendor's signature, so a stolen AGENT key still pays
  * the registered payee within the vault's limits without any request.
@@ -174,10 +175,8 @@ export async function checkRequest(m: Mandate, inv: Invoice, raw: unknown, now =
     return no('request:wrongSigner', `The payment request was signed by ${signer}, not by ${v.name}'s signing key ${expectedSigner} named in the operator's mandate. Either it is forged, or a field was changed after ${v.name} signed it.`,
       `Do not pay it. Confirm the invoice with ${v.name} through a channel you already trust; only a request signed by ${expectedSigner} is paid.`, 'signature');
   }
-  const exp = Number(r.message.expiresAt);
-  if (exp * 1000 <= now.getTime()) {
-    return no('request:expired', `The payment request expired at ${new Date(exp * 1000).toISOString()} (signed by ${v.name}, but no longer valid).`, `Ask ${v.name} for a new signed request for this invoice and resubmit the same invoice with it.`, 'expiresAt');
-  }
+  // Every signed field BEFORE the expiry: `request:expired` then always means "a genuine request for THIS invoice,
+  // only too old" (the payer's resend exception relies on it). An expired request for another invoice is a mismatch.
   const have: Record<(typeof SIGNED_FIELDS)[number], string> = {
     invoiceId: inv.id, invoiceHash: invoiceHash(inv), vendorId: inv.vendorId, payTo: getAddress(inv.payTo), amount: toBaseUnits(inv.amount).toString(), token: m.token,
   };
@@ -186,6 +185,10 @@ export async function checkRequest(m: Mandate, inv: Invoice, raw: unknown, now =
       return no('request:mismatch', `The invoice's ${f} is ${have[f]}, but ${v.name} signed ${f} ${r.message[f]}. The agent pays only what the vendor signed.`,
         `Resubmit the invoice exactly as ${v.name} signed it, or ask ${v.name} to sign this one.`, f);
     }
+  }
+  const exp = Number(r.message.expiresAt);
+  if (exp * 1000 <= now.getTime()) {
+    return no('request:expired', `The payment request expired at ${new Date(exp * 1000).toISOString()} (signed by ${v.name} for this invoice, but no longer valid).`, `Ask ${v.name} for a new signed request for this invoice and resubmit the same invoice with it.`, 'expiresAt');
   }
   return { ok: true, request: r, digest: requestDigest(r), signer };
 }
