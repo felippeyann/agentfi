@@ -79,7 +79,7 @@ export function compareMandates(off: Mandate, on: OnChainMandate): { mismatches:
   if (on.token !== getAddress(off.token)) mismatches.push(`token: the vault holds ${on.token}, the mandate says ${off.token}`);
   if (on.agent !== getAddress(off.payer)) mismatches.push(on.agent === '0x0000000000000000000000000000000000000000' ? 'agent: the vault has no agent (revoked or never set)' : `agent: the vault's agent is ${on.agent}, the mandate's payer is ${off.payer}`);
   if (on.payTo !== getAddress(off.vendor.address)) mismatches.push(`payTo: the vault pays ${on.payTo}, the mandate registers ${off.vendor.address}`);
-  if (on.vendor !== vendorKey(off.vendor.id)) mismatches.push(`vendor: the vault names "${on.vendorId}", the mandate "${off.vendor.id}"`);
+  if (on.vendor !== vendorKey(off.vendor.id)) mismatches.push(`vendor: the vault names ${JSON.stringify(on.vendorId).replace(/[^\x20-\x7e]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`)}, the mandate "${off.vendor.id}"`);
   const notes = [
     `on-chain limits: ≤ ${formatUnits6(on.maxPerInvoice)} tUSD8 per invoice, ≤ ${formatUnits6(on.maxPerDay)} per UTC day, until ${new Date(Number(on.expiresAt) * 1000).toISOString()}${on.paused ? ', PAUSED' : ''}; vault balance ${formatUnits6(on.balance)} tUSD8`,
   ];

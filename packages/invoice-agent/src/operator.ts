@@ -53,37 +53,91 @@ export function parseAmount(v: string | undefined, balance: bigint): bigint {
  * checks (so a refused plan is one the chain would revert) and adds what the chain does not say (a pause is not
  * lifted by setMandate; a restored key must also be in the agent's mandate file).
  */
+/** POSIX single-quote escaping: the value is one literal word in bash/sh (and, with no `'` inside, in PowerShell). */
+export function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Control and non-ASCII characters of a string read from the chain, escaped (\xNN / \u{…}) before it is printed. */
+export function printable(s: string): string {
+  return s.replace(/[^\x20-\x7e]/gu, (c) => {
+    const cp = c.codePointAt(0)!;
+    return cp <= 0xff ? `\\x${cp.toString(16).padStart(2, '0')}` : `\\u{${cp.toString(16)}}`;
+  });
+}
+
+/** What may be pasted into the owner's shell: every argument is checked against its type, then quoted. */
+export const SAFE_VENDOR_ID = /^[A-Za-z0-9._-]{1,32}$/; // 32: the vendor id is a bytes32 in the vault
+const SAFE_ACCOUNT = /^[A-Za-z0-9._-]{1,64}$/;
+class UnsafeArgument extends Error {}
+type Arg = { addr: string } | { uint: bigint | number } | { bytes32: string } | { vendorId: string } | { url: string };
+function argText(a: Arg): string {
+  if ('addr' in a) {
+    if (!isAddress(a.addr, { strict: false })) throw new UnsafeArgument(`not an address: ${printable(a.addr)}`);
+    return getAddress(a.addr);
+  }
+  if ('uint' in a) {
+    const s = String(a.uint);
+    if (!/^\d{1,78}$/.test(s)) throw new UnsafeArgument(`not a whole number: ${printable(s)}`);
+    return s;
+  }
+  if ('bytes32' in a) {
+    if (!/^0x[0-9a-fA-F]{64}$/.test(a.bytes32)) throw new UnsafeArgument(`not a bytes32: ${printable(a.bytes32)}`);
+    return a.bytes32;
+  }
+  if ('vendorId' in a) {
+    if (!SAFE_VENDOR_ID.test(a.vendorId)) {
+      throw new UnsafeArgument(`the vault's vendor id ${JSON.stringify(printable(a.vendorId))} is not 1-32 characters of A-Z a-z 0-9 . _ -: no command is printed for it (it could not be pasted into a shell safely). Read the vault on the explorer and set the mandate by hand.`);
+    }
+    return a.vendorId;
+  }
+  if (!/^https?:\/\/[A-Za-z0-9.\-:[\]_~/%?=&+@]+$/.test(a.url)) throw new UnsafeArgument(`the RPC URL ${JSON.stringify(printable(a.url))} has characters that are not printed into a command`);
+  return a.url;
+}
+
 export function planOperatorAction(action: OperatorAction, on: OnChainMandate, t: OperatorTarget): OperatorPlan {
-  const v = on.vault;
-  const rpcAlias = t.chainId === AEVUM ? 'aevum' : t.rpcUrl;
+  const refuse = (title: string, why: string): OperatorPlan => ({ verdict: 'refused', title, forge: [], cast: '', expect: '', notes: [why] });
+  if (!SAFE_ACCOUNT.test(t.account)) return refuse('the Foundry account name', `--account must be 1-64 characters of A-Z a-z 0-9 . _ - (the keystore name); got ${JSON.stringify(printable(t.account))}`);
+  try {
+    return plan(action, on, t, refuse);
+  } catch (e) {
+    if (e instanceof UnsafeArgument) return refuse('nothing printed', e.message);
+    throw e;
+  }
+}
+
+function plan(action: OperatorAction, on: OnChainMandate, t: OperatorTarget, refuse: (title: string, why: string) => OperatorPlan): OperatorPlan {
+  const q = (a: Arg) => shellQuote(argText(a));
+  const v: Arg = { addr: on.vault };
+  const rpc = t.chainId === AEVUM ? 'aevum' : q({ url: t.rpcUrl });
   // On another chain than Aevum the script needs to be told which chain and token to accept (bash syntax).
-  const envPrefix = t.chainId === AEVUM ? '' : `EXPECTED_CHAIN_ID=${t.chainId} TUSD8=${on.token} `;
-  const forge = (sig: string, args: string) => {
-    const base = `${envPrefix}forge script script/InvoiceMandate.s.sol --sig "${sig}" ${args} --rpc-url ${rpcAlias} --account ${t.account}`;
+  const envPrefix = t.chainId === AEVUM ? '' : `EXPECTED_CHAIN_ID=${q({ uint: t.chainId })} TUSD8=${q({ addr: on.token })} `;
+  const account = shellQuote(t.account);
+  const forge = (sig: string, args: Arg[]) => {
+    const base = `${envPrefix}forge script script/InvoiceMandate.s.sol --sig ${shellQuote(sig)} ${args.map(q).join(' ')} --rpc-url ${rpc} --account ${account}`;
     return [`${base}    # simulate`, `${base} --broadcast`];
   };
-  const cast = (sig: string, args = '') => `cast send ${v} "${sig}"${args ? ` ${args}` : ''} --rpc-url ${t.rpcUrl} --account ${t.account}`;
+  const cast = (sig: string, args: Arg[] = []) => `cast send ${q(v)} ${shellQuote(sig)}${args.length ? ` ${args.map(q).join(' ')}` : ''} --rpc-url ${q({ url: t.rpcUrl })} --account ${account}`;
   const notes: string[] = [];
-  const refuse = (title: string, why: string): OperatorPlan => ({ verdict: 'refused', title, forge: [], cast: '', expect: '', notes: [why] });
   const noop = (title: string, why: string): OperatorPlan => ({ verdict: 'noop', title, forge: [], cast: '', expect: '', notes: [why] });
 
   switch (action.kind) {
     case 'pause':
       if (on.paused) return noop('PAUSE the vault', 'the vault is already paused: nothing to sign.');
-      return { verdict: 'sign', title: 'PAUSE the vault: every payInvoice reverts MandatePaused from the next block; the agent, the mandate and the funds stay as they are', forge: forge('pause(address)', v), cast: cast('pause()'), expect: 'paused YES · can the agent pay now? NO', notes };
+      return { verdict: 'sign', title: 'PAUSE the vault: every payInvoice reverts MandatePaused from the next block; the agent, the mandate and the funds stay as they are', forge: forge('pause(address)', [v]), cast: cast('pause()'), expect: 'paused YES · can the agent pay now? NO', notes };
     case 'unpause':
       if (!on.paused) return noop('UNPAUSE the vault', 'the vault is not paused: nothing to sign.');
       if (on.agent === ZERO) notes.push('the agent is revoked: unpausing alone lets nobody pay (restore an agent with ops restore).');
-      return { verdict: 'sign', title: 'UNPAUSE the vault: the agent the vault names can pay again, within the mandate', forge: forge('unpause(address)', v), cast: cast('unpause()'), expect: 'paused no', notes };
+      return { verdict: 'sign', title: 'UNPAUSE the vault: the agent the vault names can pay again, within the mandate', forge: forge('unpause(address)', [v]), cast: cast('unpause()'), expect: 'paused no', notes };
     case 'revoke':
       if (on.agent === ZERO) return noop('REVOKE the agent', 'the vault has no agent (already revoked): nothing to sign (the contract would revert NoAgent).');
       return {
         verdict: 'sign', title: `REVOKE the agent ${on.agent}: from the next block every payInvoice it signs reverts NotAgent; nothing else changes (funds, limits, settlements, pause)`,
-        forge: forge('revokeAgent(address)', v), cast: cast('revokeAgent()'), expect: 'agent NONE (revoked) · can the agent pay now? NO', notes: ['the revoked key stays revoked for good unless a later setMandate names it again (ops restore).'],
+        forge: forge('revokeAgent(address)', [v]), cast: cast('revokeAgent()'), expect: 'agent NONE (revoked) · can the agent pay now? NO', notes: ['the revoked key stays revoked for good unless a later setMandate names it again (ops restore).'],
       };
     case 'restore': {
       const title = 'RESTORE an agent (setMandate)';
-      if (!isAddress(action.agent)) return refuse(title, `--agent must be an address; got ${JSON.stringify(action.agent)}`);
+      if (!isAddress(action.agent)) return refuse(title, `--agent must be an address; got ${JSON.stringify(printable(action.agent))}`);
       const agent = getAddress(action.agent);
       if (agent === ZERO || agent === on.operator) return refuse(title, 'the agent cannot be 0x0 or the operator itself (the contract reverts InvalidMandate("agent")).');
       if (agent === on.payTo || agent === on.token || agent === on.vault) return refuse(title, 'the agent cannot be the payee, the token or the vault (the contract reverts InvalidMandate).');
@@ -96,9 +150,9 @@ export function planOperatorAction(action: OperatorAction, on: OnChainMandate, t
       notes.push('the same vendor id, payee and limits as now; only the agent and the expiry change. The agent\'s mandate file must name this key as payer (ops mandate … --payer), or the agent refuses to start.');
       notes.push(`the forge line computes the expiry when it runs (${action.days} days); the cast line fixes it now: ${new Date(Number(expiresAt) * 1000).toISOString()}.`);
       return {
-        verdict: 'sign', title: `RESTORE: name ${agent} as the agent, vendor "${on.vendorId}" → ${on.payTo}, ≤ ${formatUnits6(on.maxPerInvoice)} tUSD8 per invoice, ≤ ${formatUnits6(on.maxPerDay)} per UTC day, ${action.days} days`,
-        forge: forge('setMandate(address,address,string,address,uint48,uint48,uint256)', `${v} ${agent} ${on.vendorId} ${on.payTo} ${on.maxPerInvoice} ${on.maxPerDay} ${action.days}`),
-        cast: cast('setMandate(address,bytes32,address,uint48,uint48,uint40)', `${agent} ${on.vendor} ${on.payTo} ${on.maxPerInvoice} ${on.maxPerDay} ${expiresAt}`),
+        verdict: 'sign', title: `RESTORE: name ${agent} as the agent, vendor "${argText({ vendorId: on.vendorId })}" → ${on.payTo}, ≤ ${formatUnits6(on.maxPerInvoice)} tUSD8 per invoice, ≤ ${formatUnits6(on.maxPerDay)} per UTC day, ${action.days} days`,
+        forge: forge('setMandate(address,address,string,address,uint48,uint48,uint256)', [v, { addr: agent }, { vendorId: on.vendorId }, { addr: on.payTo }, { uint: on.maxPerInvoice }, { uint: on.maxPerDay }, { uint: action.days }]),
+        cast: cast('setMandate(address,bytes32,address,uint48,uint48,uint40)', [{ addr: agent }, { bytes32: on.vendor }, { addr: on.payTo }, { uint: on.maxPerInvoice }, { uint: on.maxPerDay }, { uint: expiresAt }]),
         expect: `agent ${agent}${on.paused ? ' · paused YES (until ops unpause)' : ' · can the agent pay now? yes'}`, notes,
       };
     }
@@ -108,13 +162,13 @@ export function planOperatorAction(action: OperatorAction, on: OnChainMandate, t
       if (action.amount > on.balance) return refuse(title, `the vault holds ${formatUnits6(on.balance)} tUSD8, less than ${formatUnits6(action.amount)} (the transfer would revert).`);
       const human = `${formatUnits6(action.amount)} tUSD8`;
       if (action.to !== undefined) {
-        if (!isAddress(action.to)) return refuse(title, `--to must be an address; got ${JSON.stringify(action.to)}`);
+        if (!isAddress(action.to)) return refuse(title, `--to must be an address; got ${JSON.stringify(printable(action.to))}`);
         const to = getAddress(action.to);
         if (to === ZERO || to === on.vault) return refuse(title, 'the recipient cannot be 0x0 or the vault itself (InvalidRecipient).');
-        return { verdict: 'sign', title: `WITHDRAW ${human} from the vault to ${to}`, forge: forge('withdrawTo(address,address,uint256)', `${v} ${to} ${action.amount}`), cast: cast('withdrawTo(address,uint256)', `${to} ${action.amount}`), expect: `balance ${formatUnits6(on.balance - action.amount)} tUSD8`, notes };
+        return { verdict: 'sign', title: `WITHDRAW ${human} from the vault to ${to}`, forge: forge('withdrawTo(address,address,uint256)', [v, { addr: to }, { uint: action.amount }]), cast: cast('withdrawTo(address,uint256)', [{ addr: to }, { uint: action.amount }]), expect: `balance ${formatUnits6(on.balance - action.amount)} tUSD8`, notes };
       }
       if (on.balance === action.amount && !on.paused && on.agent !== ZERO) notes.push('this empties the vault: the agent\'s next payment reverts (TransferFailed) until it is funded again.');
-      return { verdict: 'sign', title: `WITHDRAW ${human} from the vault to the operator ${on.operator}`, forge: forge('withdraw(address,uint256)', `${v} ${action.amount}`), cast: cast('withdraw(uint256)', String(action.amount)), expect: `balance ${formatUnits6(on.balance - action.amount)} tUSD8`, notes };
+      return { verdict: 'sign', title: `WITHDRAW ${human} from the vault to the operator ${on.operator}`, forge: forge('withdraw(address,uint256)', [v, { uint: action.amount }]), cast: cast('withdraw(uint256)', [{ uint: action.amount }]), expect: `balance ${formatUnits6(on.balance - action.amount)} tUSD8`, notes };
     }
   }
 }
@@ -139,7 +193,7 @@ export function describeVault(on: OnChainMandate, chainId: number): string[] {
     `  operator   ${on.operator}`,
     `  agent      ${on.agent === ZERO ? 'NONE (revoked: no key can pay)' : on.agent}`,
     `  paused     ${on.paused ? 'YES (every payInvoice reverts MandatePaused)' : 'no'}`,
-    `  vendor     "${on.vendorId}" → payTo ${on.payTo}`,
+    `  vendor     "${printable(on.vendorId)}" → payTo ${on.payTo}`,
     `  limits     ≤ ${formatUnits6(on.maxPerInvoice)} tUSD8 per invoice, ≤ ${formatUnits6(on.maxPerDay)} per calendar UTC day`,
     `  expires    ${on.expiresAt === 0n ? 'never set' : new Date(Number(on.expiresAt) * 1000).toISOString()}${expired && on.expiresAt !== 0n ? ' (EXPIRED)' : ''}`,
     `  today      spent ${formatUnits6(on.spentToday)} tUSD8, remaining ${formatUnits6(on.remainingToday)}`,

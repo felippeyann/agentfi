@@ -31,7 +31,7 @@ import { formatUnits6 } from './invoice.js';
 import { Ledger } from './ledger.js';
 import { loadMandate, saveMandate } from './mandate.js';
 import { inquireInvoice, verifyInvoice } from './inquiry.js';
-import { blockers, describeVault, parseAmount, planOperatorAction, renderPlan, type OperatorAction } from './operator.js';
+import { blockers, describeVault, parseAmount, planOperatorAction, printable, renderPlan, shellQuote, type OperatorAction } from './operator.js';
 import { InvoicePayer } from './payer.js';
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -98,7 +98,7 @@ async function main(): Promise<number> {
     if (cfg.chain.vault) {
       const on = await readVault(cfg.chain);
       const { mismatches, notes } = compareMandates(m, on);
-      console.log(`Vault ${on.vault} (operator ${on.operator}): agent ${on.agent} · vendor "${on.vendorId}" → ${on.payTo} · ${notes.join('; ')}`);
+      console.log(`Vault ${on.vault} (operator ${on.operator}): agent ${on.agent} · vendor "${printable(on.vendorId)}" → ${on.payTo} · ${notes.join('; ')}`);
       for (const x of mismatches) console.log(`  MISMATCH with the mandate file: ${x}`);
       const b = blockers(on);
       console.log(`  controls: paused ${on.paused ? 'YES' : 'no'} · agent ${on.agent === '0x0000000000000000000000000000000000000000' ? 'NONE (revoked)' : 'set'} · spent today ${formatUnits6(on.spentToday)} tUSD8, remaining ${formatUnits6(on.remainingToday)} · can the agent pay now? ${b.length ? `NO: ${b.join(', ')}` : 'yes'}`);
@@ -217,7 +217,7 @@ async function vaultTarget(): Promise<{ cfg: ChainConfig; rpcFlags: string }> {
   const cfg: ChainConfig = { rpcUrl, chainId, token: mandate?.token ?? probe.token, vault: getAddress(vault) };
   const code = await publicClientFor(cfg).getCode({ address: getAddress(vault) });
   if (!code || code === '0x') throw new Error(`no contract at ${vault} on chain ${chainId}`);
-  return { cfg, rpcFlags: network ? '--network aevum' : `--rpc ${rpcUrl}` };
+  return { cfg, rpcFlags: network ? '--network aevum' : `--rpc ${shellQuote(rpcUrl)}` };
 }
 
 async function operatorCommand(): Promise<number> {

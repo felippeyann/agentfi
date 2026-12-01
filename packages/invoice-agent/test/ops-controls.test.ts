@@ -21,7 +21,7 @@ import { INVOICE_MANDATE_ABI, INVOICE_MANDATE_BYTECODE } from '../src/generated/
 import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from '../src/generated/local-test-usd8.js';
 import { Ledger } from '../src/ledger.js';
 import type { Mandate } from '../src/mandate.js';
-import { planOperatorAction, parseAmount, ZERO } from '../src/operator.js';
+import { describeVault, planOperatorAction, parseAmount, printable, shellQuote, ZERO } from '../src/operator.js';
 import { InvoicePayer } from '../src/payer.js';
 import { vendorKey, type OnChainMandate } from '../src/vault.js';
 import { freePort } from './fixtures/free-port.js';
@@ -56,12 +56,12 @@ describe('ops controls: the plan printed for the operator (no chain)', () => {
   it('pause / unpause / revoke on Aevum: the forge script line (alias aevum, --account) and the cast line; never a key', () => {
     const p = planOperatorAction({ kind: 'pause' }, sample(), AEVUM);
     assert.equal(p.verdict, 'sign');
-    assert.equal(p.forge[1], `forge script script/InvoiceMandate.s.sol --sig "pause(address)" ${sample().vault} --rpc-url aevum --account qday-operator --broadcast`);
-    assert.equal(p.cast, `cast send ${sample().vault} "pause()" --rpc-url https://rpc-test.qday.info --account qday-operator`);
+    assert.equal(p.forge[1], `forge script script/InvoiceMandate.s.sol --sig 'pause(address)' '${sample().vault}' --rpc-url aevum --account 'qday-operator' --broadcast`);
+    assert.equal(p.cast, `cast send '${sample().vault}' 'pause()' --rpc-url 'https://rpc-test.qday.info' --account 'qday-operator'`);
     const r = planOperatorAction({ kind: 'revoke' }, sample(), AEVUM);
-    assert.match(r.forge[1]!, /--sig "revokeAgent\(address\)"/);
-    assert.match(r.cast, /"revokeAgent\(\)"/);
-    assert.equal(planOperatorAction({ kind: 'unpause' }, sample({ paused: true }), AEVUM).cast.includes('"unpause()"'), true);
+    assert.match(r.forge[1]!, /--sig 'revokeAgent\(address\)'/);
+    assert.match(r.cast, /'revokeAgent\(\)'/);
+    assert.equal(planOperatorAction({ kind: 'unpause' }, sample({ paused: true }), AEVUM).cast.includes("'unpause()'"), true);
     for (const plan of [p, r]) for (const line of [...plan.forge, plan.cast]) assert.doesNotMatch(line, /private-key|PRIVATE_KEY|0x[0-9a-f]{64}/i, 'no key on any printed line');
   });
 
@@ -82,12 +82,34 @@ describe('ops controls: the plan printed for the operator (no chain)', () => {
   it('restore keeps the vendor, payee and limits; warns that setMandate does not lift a pause; withdraw --to uses withdrawTo', () => {
     const p = planOperatorAction({ kind: 'restore', agent: NEW_AGENT, days: 7 }, sample({ agent: ZERO, paused: true }), AEVUM);
     assert.equal(p.verdict, 'sign');
-    assert.match(p.forge[1]!, new RegExp(`"setMandate\\(address,address,string,address,uint48,uint48,uint256\\)" ${sample().vault} ${NEW_AGENT} vendor-1 ${VENDOR} 1000000 1000000 7 `));
-    assert.match(p.cast, new RegExp(`"setMandate\\(address,bytes32,address,uint48,uint48,uint40\\)" ${NEW_AGENT} ${vendorKey('vendor-1')} ${VENDOR} 1000000 1000000 ${1_900_000_000 + 7 * 86_400} `));
+    assert.match(p.forge[1]!, new RegExp(`'setMandate\\(address,address,string,address,uint48,uint48,uint256\\)' '${sample().vault}' '${NEW_AGENT}' 'vendor-1' '${VENDOR}' '1000000' '1000000' '7' `));
+    assert.match(p.cast, new RegExp(`'setMandate\\(address,bytes32,address,uint48,uint48,uint40\\)' '${NEW_AGENT}' '${vendorKey('vendor-1')}' '${VENDOR}' '1000000' '1000000' '${1_900_000_000 + 7 * 86_400}' `));
     assert.ok(p.notes.some((n) => /never lifts a pause/.test(n)));
     const w = planOperatorAction({ kind: 'withdraw', amount: 500_000n, to: VENDOR }, sample(), AEVUM);
-    assert.match(w.cast, new RegExp(`"withdrawTo\\(address,uint256\\)" ${VENDOR} 500000 `));
-    assert.match(planOperatorAction({ kind: 'withdraw', amount: 500_000n }, sample(), AEVUM).cast, /"withdraw\(uint256\)" 500000 /);
+    assert.match(w.cast, new RegExp(`'withdrawTo\\(address,uint256\\)' '${VENDOR}' '500000' `));
+    assert.match(planOperatorAction({ kind: 'withdraw', amount: 500_000n }, sample(), AEVUM).cast, /'withdraw\(uint256\)' '500000' /);
+  });
+
+  it('a vendor id read from the chain that is not plain [A-Za-z0-9._-] is refused: no command is printed for it', () => {
+    for (const evil of ['v1;rm -rf ~', 'v$(id)', 'v`id`', "v'x", 'v"x', 'v\nrm', 'v 1', 'v\x07', '']) {
+      const p = planOperatorAction({ kind: 'restore', agent: NEW_AGENT, days: 7 }, sample({ agent: ZERO, vendorId: evil }), AEVUM);
+      assert.equal(p.verdict, 'refused', JSON.stringify(evil));
+      assert.deepEqual([p.forge, p.cast], [[], ''], 'nothing to paste');
+      assert.doesNotMatch(p.notes.join(' '), /[\x00-\x1f]/, 'the refusal itself escapes control characters');
+    }
+    const ok = planOperatorAction({ kind: 'restore', agent: NEW_AGENT, days: 7 }, sample({ agent: ZERO, vendorId: 'Vendor_1.a-b' }), AEVUM);
+    assert.equal(ok.verdict, 'sign');
+    assert.match(ok.forge[1]!, / 'Vendor_1\.a-b' /);
+  });
+
+  it('shell quoting, an unsafe account name or RPC URL refused, and control characters escaped in status', () => {
+    assert.equal(shellQuote("a'b"), `'a'\\''b'`);
+    assert.equal(planOperatorAction({ kind: 'pause' }, sample(), { ...AEVUM, account: 'op;id' }).verdict, 'refused');
+    assert.equal(planOperatorAction({ kind: 'pause' }, sample(), { chainId: 31337, rpcUrl: 'http://x/$(id)', account: 'a' }).verdict, 'refused');
+    assert.equal(printable('ok\x1b[2J\nx‮'), 'ok\\x1b[2J\\x0ax\\u{202e}');
+    const lines = describeVault(sample({ vendorId: 'ev\x1b[31mil\r\n' }), 44005).join('\n');
+    assert.match(lines, /vendor +"ev\\x1b\[31mil\\x0d\\x0a"/);
+    assert.doesNotMatch(lines.replace(/\n/g, ''), /[\x00-\x1f\x7f]/);
   });
 });
 
@@ -112,7 +134,7 @@ function ops(...args: string[]): Promise<{ code: number; text: string }> {
 async function runCast(text: string): Promise<void> {
   const line = /^\s*(cast send .*)$/m.exec(text)?.[1];
   assert.ok(line, `no cast line in:\n${text}`);
-  const args = [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2]!).slice(1);
+  const args = [...line.matchAll(/'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2]!).slice(1);
   const i = args.indexOf('--account');
   assert.equal(args[i + 1], 'test-operator');
   args.splice(i, 2, '--unlocked', '--from', OPERATOR);
@@ -166,8 +188,8 @@ describe('ops controls on a local vault: print → the operator signs → ops st
     // pause
     const pause = await ops('pause', ...flags);
     assert.equal(pause.code, 0, pause.text);
-    assert.match(pause.text, /forge script script\/InvoiceMandate\.s\.sol --sig "pause\(address\)" .* --account test-operator --broadcast/);
-    assert.match(pause.text, /EXPECTED_CHAIN_ID=31337 TUSD8=/, 'off Aevum, the script is told which chain and token to accept');
+    assert.match(pause.text, /forge script script\/InvoiceMandate\.s\.sol --sig 'pause\(address\)' .* --account 'test-operator' --broadcast/);
+    assert.match(pause.text, /EXPECTED_CHAIN_ID='31337' TUSD8='0x/, 'off Aevum, the script is told which chain and token to accept');
     await runCast(pause.text);
     s = await status();
     assert.match(s, /paused +YES/);
@@ -216,7 +238,7 @@ describe('ops controls on a local vault: print → the operator signs → ops st
     assert.match(tooMuch.text, /REFUSED: the vault holds 19 tUSD8/);
     const out = await ops('withdraw', 'all', '--to', RESCUE, ...flags);
     assert.equal(out.code, 0, out.text);
-    assert.match(out.text, /"withdrawTo\(address,uint256\)"/);
+    assert.match(out.text, /'withdrawTo\(address,uint256\)'/);
     await runCast(out.text);
     assert.equal(await balanceOf(cfg, RESCUE), 19_000_000n);
     assert.match(await status(), /can the agent pay now\? NO: vault empty/);
