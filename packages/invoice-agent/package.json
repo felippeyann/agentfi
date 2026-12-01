@@ -8,6 +8,8 @@
   "scripts": {
     "demo": "tsx src/demo.ts",
     "demo:vault": "tsx src/demo.ts --vault",
+    "demo:requests": "tsx src/demo-requests.ts",
+    "request:sign": "tsx src/request-sign.ts",
     "server": "tsx src/server.ts",
     "ops": "tsx src/ops.ts",
     "preflight": "tsx src/preflight.ts",

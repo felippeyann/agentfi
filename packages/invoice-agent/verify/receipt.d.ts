@@ -3,10 +3,24 @@ import type { PageVerdict, Rpc } from './verify.js';
 
 export const RECEIPT_FORMAT: 'agentfi.invoice-receipt';
 export const RECEIPT_VERSION: 1;
+export const RECEIPT_VERSION_SIGNED: 2;
+
+/** The vendor's signed payment request a version 2 receipt carries (verify/request.js, src/request.ts). */
+export interface ReceiptRequest {
+  format: 'agentfi.payment-request';
+  digest: string;
+  signature: string;
+  domain: { name: string; version: string; chainId: number; verifyingContract: string };
+  message: { invoiceId: string; invoiceHash: string; vendorId: string; payTo: string; amount: string; token: string; expiresAt: string; nonce: string };
+}
+export interface Eip712 {
+  hashTypedData: (t: any) => string;
+  recoverTypedDataAddress: (t: any) => Promise<string>;
+}
 
 export interface Receipt {
   format: 'agentfi.invoice-receipt';
-  version: 1;
+  version: 1 | 2;
   note: string;
   network: { chainId: number; caip2: string };
   vault: string;
@@ -28,6 +42,8 @@ export interface Receipt {
   finality: { rule: 'finalized'; finalizedBlockAtIssue?: number };
   issued: { at: string; by: string; rpc?: string };
   explorer?: string;
+  /** Version 2 only. */
+  request?: ReceiptRequest;
 }
 
 /** The consumer's own record of the invoice it expects to be paid. */
@@ -39,9 +55,11 @@ export interface ExpectedInvoice {
   vendorId: string;
   payee: string;
   amountUnits: string;
+  /** The vendor's signing address, required to check a signed request (checkReceipt with eip712). */
+  vendorSigner?: string;
 }
 
-export type ReceiptState = 'settle' | 'divergent' | 'not_paid' | 'mismatch' | 'pending' | 'inconclusive' | 'invalid';
+export type ReceiptState = 'settle' | 'divergent' | 'not_paid' | 'mismatch' | 'pending' | 'inconclusive' | 'invalid' | 'request_invalid' | 'request_mismatch';
 export interface ReceiptCheck {
   state: ReceiptState;
   decision: 'settle' | 'retry' | 'reject';
@@ -58,11 +76,13 @@ export interface ReceiptCheck {
   settlementId?: string;
   proof?: { txHash: string; blockNumber: number; blockHash?: string; finalizedBlock?: number };
   verdict?: PageVerdict;
+  /** request_invalid / request_mismatch: the field that failed. */
+  field?: string;
 }
 
-export function buildReceipt(v: PageVerdict, o?: { rpcUrl?: string; issuedAt?: string }): Receipt;
+export function buildReceipt(v: PageVerdict, o?: { rpcUrl?: string; issuedAt?: string; request?: { digest: string; signature: string; signed: { domain: ReceiptRequest['domain']; message: ReceiptRequest['message'] } } }): Receipt;
 export function settlementId(r: Receipt): string;
 export function validateReceipt(r: unknown): { ok: boolean; problems: string[] };
 export function validateExpected(x: unknown): { ok: boolean; problems: string[] };
 export function compareClaims(r: Receipt, x: ExpectedInvoice): { field: string; expected: unknown; receipt: unknown }[];
-export function checkReceipt(o: { rpc: Rpc; receipt: unknown; expected: unknown }): Promise<ReceiptCheck>;
+export function checkReceipt(o: { rpc: Rpc; receipt: unknown; expected: unknown; eip712?: Eip712 }): Promise<ReceiptCheck>;
