@@ -1,0 +1,6 @@
+{
+  "filter_paths": "lib/|test/|script/",
+  "exclude_dependencies": true,
+  "detectors_to_exclude": "incorrect-equality,timestamp,low-level-calls,reentrancy-events",
+  "fail_on": "low"
+}
