@@ -114,7 +114,7 @@ describe('ops controls: the plan printed for the operator (no chain)', () => {
 const opsArgs = (line: string) => [...line.matchAll(/(?:'[^']*'|\\'|[^\s'\\]+)+/g)].map((m) => m[0].replace(/'([^']*)'|\\(')/g, '$1$2')).slice(4);
 
 describe('restore → ops mandate: the vendor.signer is never dropped silently (M2)', () => {
-  const SIGNER = getAddress('0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65');
+  const SIGNER = getAddress('0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc');
   const withSigner = { vendor: { id: 'vendor-1', name: "Acme's Ltd", address: VENDOR, signer: SIGNER }, approvedBy: 'Ops Lead' };
 
   it('restore prints the complete ops mandate line, with the current file\'s --vendor-signer; without a file it warns', () => {
@@ -140,7 +140,7 @@ describe('restore → ops mandate: the vendor.signer is never dropped silently (
 
     const silent = await opsWith(env, 'mandate', ...base);
     assert.equal(silent.code, 1, silent.text);
-    assert.match(silent.text, /REFUSED: the mandate at .* requires payment requests signed by 0x15d3/);
+    assert.match(silent.text, /REFUSED: the mandate at .* requires payment requests signed by 0x9965/);
     assert.match(silent.text, /Nothing was written/);
     assert.equal(read().vendor.signer, SIGNER, 'the file is unchanged');
     assert.match((await opsWith(env, 'mandate', ...base, '--vendor-signer', SIGNER, '--no-vendor-signer')).text, /not both/);
