@@ -5,6 +5,8 @@
  *                          --vendor-address 0x… --max-per-invoice 10 --max-per-day 50 [--expires ISO] --by NAME
  *                          [--vault 0x…]   pay through the operator's InvoiceMandate vault (payer = the vault's agent key)
  *                          [--vendor-signer 0x…]   require a payment request signed by this vendor key (src/request.ts)
+ *                          [--no-vendor-signer]    drop an existing vendor.signer on purpose (without either flag, rewriting
+ *                                                  a mandate file that has one is refused: no silent switch to unsigned)
  *   npm run ops -- status            the mandate, every invoice in the ledger, balances and on-chain transfers
  *   npm run ops -- verify <invoiceId>  checks a receipt against the chain, independently of the agent's answer
  *   npm run ops -- reconcile [<invoiceId>]  brings open rows up to what the chain says (never signs)
@@ -25,6 +27,7 @@
  *
  * Environment: INVOICE_RPC_URL, INVOICE_MANDATE, INVOICE_LEDGER (as the agent).
  */
+import { existsSync, readFileSync } from 'node:fs';
 import { getAddress, isAddress, type Hex } from 'viem';
 import { assertNodeChain, balanceOf, fundsSource, IncompleteLogScanError, publicClientFor, receiptOf, transfersFrom, type ChainConfig } from './chain.js';
 import { compareMandates, readVault } from './vault.js';
@@ -32,7 +35,7 @@ import { KNOWN_NETWORKS, loadConfig } from './config.js';
 import { describeRule, explorerTx, judgeFinality, ruleFor } from './finality.js';
 import { formatUnits6 } from './invoice.js';
 import { Ledger } from './ledger.js';
-import { loadMandate, saveMandate } from './mandate.js';
+import { loadMandate, saveMandate, type Mandate } from './mandate.js';
 import { inquireInvoice, verifyInvoice } from './inquiry.js';
 import { blockers, chainLabel, describeVault, parseAmount, planOperatorAction, printable, renderPlan, rpcUrlProblem, shellQuote, type OperatorAction } from './operator.js';
 import { InvoicePayer } from './payer.js';
@@ -52,6 +55,25 @@ async function main(): Promise<number> {
       if (!v) throw new Error(`--${n} is required`);
       return v;
     };
+    // Never a silent downgrade to unsigned invoices: an existing vendor.signer is kept only by naming it again
+    // (--vendor-signer), and dropped only on purpose (--no-vendor-signer).
+    const dropSigner = rest.includes('--no-vendor-signer');
+    if (dropSigner && flag('vendor-signer') !== undefined) throw new Error('pass either --vendor-signer 0x… or --no-vendor-signer, not both');
+    let current: unknown;
+    if (existsSync(path)) {
+      try {
+        current = (JSON.parse(readFileSync(path, 'utf8')) as { vendor?: { signer?: unknown } })?.vendor?.signer;
+      } catch {
+        current = undefined; // an unreadable file has no signer to keep; it is replaced
+      }
+    }
+    if (current !== undefined && current !== null && flag('vendor-signer') === undefined && !dropSigner) {
+      console.log(`REFUSED: the mandate at ${path} requires payment requests signed by ${printable(String(current))} (vendor.signer), and this command names no --vendor-signer: writing it would make the agent pay invoices WITHOUT a signed request. Nothing was written.`);
+      console.log(`  keep it:   add --vendor-signer ${printable(String(current))} (or another address to replace the key)`);
+      console.log('  drop it:   add --no-vendor-signer (only if the operator decided the vendor no longer signs its requests)');
+      return 1;
+    }
+    if (dropSigner && current !== undefined && current !== null) console.log(`note: vendor.signer ${printable(String(current))} removed on purpose (--no-vendor-signer): the agent now pays unsigned invoices within the mandate.`);
     saveMandate(path, {
       chainId: Number(req('chain-id')),
       token: getAddress(req('token')),
@@ -224,7 +246,7 @@ function expectedChain(): { chainId: number; how: string } {
 }
 
 /** The vault and the node: --vault / --rpc / --network aevum / --chain-id, else INVOICE_RPC_URL and the mandate file's vault. */
-async function vaultTarget(): Promise<{ cfg: ChainConfig; rpcFlags: string }> {
+async function vaultTarget(): Promise<{ cfg: ChainConfig; rpcFlags: string; mandate?: Mandate }> {
   const network = flag('network');
   const want = expectedChain();
   const mandatePath = process.env['INVOICE_MANDATE']?.trim();
@@ -247,11 +269,13 @@ async function vaultTarget(): Promise<{ cfg: ChainConfig; rpcFlags: string }> {
   if (!code || code === '0x') throw new Error(`no contract at ${vault} on chain ${chainId}`);
   // The status line printed for the confirmation carries the same chain anchor as this command.
   const anchor = network ? '--network aevum' : `--chain-id ${chainId}`;
-  return { cfg, rpcFlags: flag('rpc') !== undefined || !network ? `--rpc ${shellQuote(rpcUrl)} ${anchor}` : anchor };
+  // The mandate file counts for this vault only when it names this vault on this chain.
+  const sameVault = mandate && mandate.vault === cfg.vault && mandate.chainId === chainId ? mandate : undefined;
+  return { cfg, rpcFlags: flag('rpc') !== undefined || !network ? `--rpc ${shellQuote(rpcUrl)} ${anchor}` : anchor, ...(sameVault ? { mandate: sameVault } : {}) };
 }
 
 async function operatorCommand(): Promise<number> {
-  const { cfg, rpcFlags } = await vaultTarget();
+  const { cfg, rpcFlags, mandate } = await vaultTarget();
   const on = await readVault(cfg);
   const statusCmd = `npm run ops -- status --vault ${on.vault} ${rpcFlags}`;
   if (cmd === 'status') {
@@ -267,7 +291,7 @@ async function operatorCommand(): Promise<number> {
     if (!agent) throw new Error('usage: npm run ops -- restore --agent 0x… [--days 7] [--account NAME]');
     action = { kind: 'restore', agent, days: Number(flag('days') ?? 7) };
   } else action = { kind: cmd as 'pause' | 'unpause' | 'revoke' };
-  const t = { chainId: cfg.chainId, rpcUrl: cfg.rpcUrl, account: flag('account') ?? 'qday-operator' };
+  const t = { chainId: cfg.chainId, rpcUrl: cfg.rpcUrl, account: flag('account') ?? 'qday-operator', ...(mandate ? { mandate } : {}) };
   const plan = planOperatorAction(action, on, t);
   const [chainHeader, ...lines] = renderPlan(plan, on, t, statusCmd);
   console.log(chainHeader); // first: the chain every printed line is for

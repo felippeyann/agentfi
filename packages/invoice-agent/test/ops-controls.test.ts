@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -113,6 +113,58 @@ describe('ops controls: the plan printed for the operator (no chain)', () => {
   });
 });
 
+/** The words of a printed command line as bash reads them ('…' and '\'' unquoted), after `npm run ops --`. */
+const opsArgs = (line: string) => [...line.matchAll(/(?:'[^']*'|\\'|[^\s'\\]+)+/g)].map((m) => m[0].replace(/'([^']*)'|\\(')/g, '$1$2')).slice(4);
+
+describe('restore → ops mandate: the vendor.signer is never dropped silently (M2)', () => {
+  const SIGNER = getAddress('0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65');
+  const withSigner = { vendor: { id: 'vendor-1', name: "Acme's Ltd", address: VENDOR, signer: SIGNER }, approvedBy: 'Ops Lead' };
+
+  it('restore prints the complete ops mandate line, with the current file\'s --vendor-signer; without a file it warns', () => {
+    const p = planOperatorAction({ kind: 'restore', agent: NEW_AGENT, days: 7 }, sample({ agent: ZERO }), { ...AEVUM, mandate: withSigner });
+    const line = p.notes.find((n) => n.trim().startsWith('npm run ops -- mandate'))!.trim();
+    assert.ok(line, p.notes.join('\n'));
+    for (const part of [`--chain-id '44005'`, `--payer '${NEW_AGENT}'`, `--vendor-id 'vendor-1'`, `--vendor-name 'Acme'\\''s Ltd'`, `--vendor-address '${VENDOR}'`, `--max-per-invoice '1'`, `--max-per-day '1'`, `--vault '${sample().vault}'`, `--vendor-signer '${SIGNER}'`, `--by 'Ops Lead'`]) {
+      assert.ok(line.includes(part), `${part} in ${line}`);
+    }
+    assert.ok(p.notes.some((n) => /keeps --vendor-signer/.test(n)));
+    const bare = planOperatorAction({ kind: 'restore', agent: NEW_AGENT, days: 7 }, sample({ agent: ZERO }), AEVUM);
+    assert.ok(bare.notes.some((n) => /no mandate file for this vault was read/.test(n) && /--vendor-signer/.test(n)));
+    assert.doesNotMatch(bare.notes.find((n) => n.includes('npm run ops -- mandate'))!, /--vendor-signer/);
+  });
+
+  it('ops mandate refuses to drop an existing vendor.signer unless --no-vendor-signer; the printed restore line keeps it', async () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'invoice-agent-m2-')), 'mandate.json');
+    const env = { INVOICE_MANDATE: file };
+    const base = ['--chain-id', '44005', '--token', sample().token, '--payer', AGENT, '--vendor-id', 'vendor-1', '--vendor-name', "Acme's Ltd", '--vendor-address', VENDOR, '--max-per-invoice', '1', '--max-per-day', '1', '--by', 'test', '--vault', sample().vault];
+    assert.equal((await opsWith(env, 'mandate', ...base, '--vendor-signer', SIGNER)).code, 0);
+    const read = () => JSON.parse(readFileSync(file, 'utf8')) as Mandate;
+    assert.equal(read().vendor.signer, SIGNER);
+
+    const silent = await opsWith(env, 'mandate', ...base);
+    assert.equal(silent.code, 1, silent.text);
+    assert.match(silent.text, /REFUSED: the mandate at .* requires payment requests signed by 0x15d3/);
+    assert.match(silent.text, /Nothing was written/);
+    assert.equal(read().vendor.signer, SIGNER, 'the file is unchanged');
+    assert.match((await opsWith(env, 'mandate', ...base, '--vendor-signer', SIGNER, '--no-vendor-signer')).text, /not both/);
+
+    // The line restore prints (from this file) is accepted as is, and keeps the signer.
+    const p = planOperatorAction({ kind: 'restore', agent: NEW_AGENT, days: 7 }, sample({ agent: ZERO }), { ...AEVUM, mandate: read() });
+    const line = p.notes.find((n) => n.trim().startsWith('npm run ops -- mandate'))!.trim();
+    const restored = await opsWith(env, ...opsArgs(line));
+    assert.equal(restored.code, 0, restored.text);
+    assert.equal(read().vendor.name, "Acme's Ltd", 'quoted as bash reads it');
+    assert.equal(read().payer, NEW_AGENT);
+    assert.equal(read().vendor.signer, SIGNER, 'still requires signed requests after the restore');
+
+    const dropped = await opsWith(env, 'mandate', ...base, '--no-vendor-signer');
+    assert.equal(dropped.code, 0, dropped.text);
+    assert.match(dropped.text, /removed on purpose/);
+    assert.equal(read().vendor.signer, undefined);
+    assert.equal((await opsWith(env, 'mandate', ...base)).code, 0, 'no signer to keep: written as before');
+  });
+});
+
 let anvil: ChildProcess;
 let RPC = '';
 const rpc = async (method: string, params: unknown[] = []) =>
@@ -120,7 +172,11 @@ const rpc = async (method: string, params: unknown[] = []) =>
 
 /** `npm run ops -- …` with no INVOICE_* environment: the vault and node come from the flags only. */
 function ops(...args: string[]): Promise<{ code: number; text: string }> {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INVOICE_')));
+  return opsWith({}, ...args);
+}
+/** The same, with some INVOICE_* variables set (e.g. INVOICE_MANDATE for `ops mandate`). */
+function opsWith(extra: Record<string, string>, ...args: string[]): Promise<{ code: number; text: string }> {
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INVOICE_'))), ...extra };
   return new Promise((resolve) => {
     const c = spawn(process.execPath, ['--import', 'tsx', 'src/ops.ts', ...args], { cwd: PKG, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let text = '';

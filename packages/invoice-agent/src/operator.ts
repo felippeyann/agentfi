@@ -8,6 +8,7 @@
  */
 import { getAddress, isAddress, parseUnits } from 'viem';
 import { formatUnits6 } from './invoice.js';
+import type { Mandate } from './mandate.js';
 import type { OnChainMandate } from './vault.js';
 
 export const ZERO = '0x0000000000000000000000000000000000000000';
@@ -26,6 +27,11 @@ export interface OperatorTarget {
   rpcUrl: string;
   /** The Foundry keystore name (`cast wallet import <name> --interactive`); default qday-operator. */
   account: string;
+  /**
+   * The agent's current mandate file (INVOICE_MANDATE), when it was read and is for this vault and chain: `restore`
+   * prints the `ops mandate` line from it, keeping its `vendor.signer` (a restore must not silently drop signed requests).
+   */
+  mandate?: Pick<Mandate, 'vendor' | 'approvedBy'>;
 }
 
 export interface OperatorPlan {
@@ -161,7 +167,10 @@ function plan(action: OperatorAction, on: OnChainMandate, t: OperatorTarget, ref
       if (on.paused) notes.push('the vault is PAUSED and setMandate never lifts a pause: run ops unpause too once you want payments to resume.');
       if (on.agent === agent) notes.push('this key is already the vault\'s agent: setMandate only renews the expiry.');
       else if (on.agent !== ZERO) notes.push(`this REPLACES the current agent ${on.agent} (it can no longer pay).`);
-      notes.push('the same vendor id, payee and limits as now; only the agent and the expiry change. The agent\'s mandate file must name this key as payer (ops mandate … --payer), or the agent refuses to start.');
+      notes.push('the same vendor id, payee and limits as now; only the agent and the expiry change. The agent\'s mandate file must name this key as payer, or the agent refuses to start; once mined, rewrite it with (INVOICE_MANDATE set to that file):');
+      notes.push(`  ${mandateLine(on, t, agent, expiresAt)}`);
+      if (t.mandate?.vendor.signer) notes.push(`the line keeps --vendor-signer ${getAddress(t.mandate.vendor.signer)} from the current mandate file: the agent keeps paying only requests signed by ${printable(t.mandate.vendor.name)}'s key.`);
+      else if (!t.mandate) notes.push('no mandate file for this vault was read (INVOICE_MANDATE unset, or it names another vault or chain): if the agent\'s mandate requires signed requests, add --vendor-signer <the vendor\'s signing address> to that line (ops mandate refuses to drop an existing vendor.signer unless --no-vendor-signer is passed).');
       notes.push(`the forge line computes the expiry when it runs (${action.days} days); the cast line fixes it now: ${new Date(Number(expiresAt) * 1000).toISOString()}.`);
       return {
         verdict: 'sign', title: `RESTORE: name ${agent} as the agent, vendor "${argText({ vendorId: on.vendorId })}" → ${on.payTo}, ≤ ${formatUnits6(on.maxPerInvoice)} tUSD8 per invoice, ≤ ${formatUnits6(on.maxPerDay)} per UTC day, ${action.days} days`,
@@ -185,6 +194,24 @@ function plan(action: OperatorAction, on: OnChainMandate, t: OperatorTarget, ref
       return { verdict: 'sign', title: `WITHDRAW ${human} from the vault to the operator ${on.operator}`, forge: forge('withdraw(address,uint256)', [v, { uint: action.amount }]), cast: cast('withdraw(uint256)', [{ uint: action.amount }]), expect: `balance ${formatUnits6(on.balance - action.amount)} tUSD8`, notes };
     }
   }
+}
+
+/**
+ * The complete `ops mandate` line for the agent's mandate file after a restore: the vault's vendor, payee, limits and
+ * token, the new agent as payer, the expiry the cast line fixes, and the current file's vendor name, approver and
+ * `vendor.signer` (kept: dropping it would silently switch the agent to unsigned invoices).
+ */
+function mandateLine(on: OnChainMandate, t: OperatorTarget, agent: string, expiresAt: bigint): string {
+  const q = (a: Arg) => shellQuote(argText(a));
+  const plain = (s: string | undefined, fallback: string) => (s !== undefined && /^[\x20-\x7e]{1,64}$/.test(s) ? s : fallback);
+  const m = t.mandate;
+  return [
+    'npm run ops -- mandate', `--chain-id ${q({ uint: t.chainId })}`, `--token ${q({ addr: on.token })}`, `--payer ${q({ addr: agent })}`,
+    `--vendor-id ${q({ vendorId: on.vendorId })}`, `--vendor-name ${shellQuote(plain(m?.vendor.name, on.vendorId))}`, `--vendor-address ${q({ addr: on.payTo })}`,
+    `--max-per-invoice ${shellQuote(formatUnits6(on.maxPerInvoice))}`, `--max-per-day ${shellQuote(formatUnits6(on.maxPerDay))}`,
+    `--expires ${shellQuote(new Date(Number(expiresAt) * 1000).toISOString())}`, `--by ${shellQuote(plain(m?.approvedBy, 'operator'))}`, `--vault ${q({ addr: on.vault })}`,
+    ...(m?.vendor.signer ? [`--vendor-signer ${q({ addr: m.vendor.signer })}`] : []),
+  ].join(' ');
 }
 
 /** Why the agent cannot pay right now (empty: it can, within the limits). */
