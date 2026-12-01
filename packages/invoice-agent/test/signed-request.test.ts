@@ -142,9 +142,10 @@ for (const path of ['direct', 'vault'] as const) {
       // A genuine request for other content than the invoice: the field is named.
       const r = refusal(await p.submit(invoice('INV-S2', '6'), genuine));
       assert.equal(r.rule, 'request:mismatch');
-      assert.match(r.reason, /invoiceHash/);
+      assert.match(r.reason, /The invoice's amount is 6000000, but Acme signed amount 5000000/);
       const injected = refusal(await p.submit(invoice('INV-S2', '5', OTHER), genuine));
       assert.equal(injected.rule, 'request:mismatch', 'an injected invoice with a swapped payee is not covered by the genuine signature');
+      assert.match(injected.reason, /payTo/);
 
       assert.equal((await w.sent()).length, 0, 'no transfer');
       assert.equal(await w.agentNonce(), nonce0, 'nothing signed by the agent: its nonce did not move');

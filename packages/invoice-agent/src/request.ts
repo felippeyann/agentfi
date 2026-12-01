@@ -51,7 +51,7 @@ export interface RequestMessage {
 export interface SignedRequest { format: typeof REQUEST_FORMAT; version: number; domain: RequestDomain; message: RequestMessage; signature: string }
 
 /** The fields compared with the invoice and the mandate, in this order; a refusal names the first that differs. */
-export const SIGNED_FIELDS = ['invoiceId', 'invoiceHash', 'vendorId', 'payTo', 'amount', 'token'] as const;
+export const SIGNED_FIELDS = ['invoiceId', 'vendorId', 'payTo', 'amount', 'token', 'invoiceHash'] as const;
 
 export class RequestError extends Error {}
 
