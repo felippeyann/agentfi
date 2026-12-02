@@ -245,7 +245,7 @@ describe('ops controls on a local vault: print → the operator signs → ops st
     assert.match(pause.text, /EXPECTED_CHAIN_ID='31337' TUSD8='0x/, 'off Aevum, the script is told which chain and token to accept');
     const stdout = pause.text.split('\n').filter((l) => !/ExperimentalWarning|--trace-warnings/.test(l));
     assert.match(stdout[0]!, /^ON CHAIN 31337: every line below is for this chain only/, 'the chain first, prominently');
-    assert.match(pause.text, /cast send .* --chain '31337' --account 'test-operator'/, 'cast refuses another chain itself');
+    assert.match(pause.text, /cast send .* --chain '31337' --account 'test-operator'/, 'cast signs for the stated chain (EIP-155): a node of another chain rejects the transaction');
     assert.ok(pause.text.includes(`npm run ops -- status --vault ${vault} --rpc '${RPC}' --chain-id 31337`), 'the confirmation carries the same chain anchor');
     await runCast(pause.text);
     s = await status();

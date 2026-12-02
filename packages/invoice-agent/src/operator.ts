@@ -135,8 +135,9 @@ function plan(action: OperatorAction, on: OnChainMandate, t: OperatorTarget, ref
     const base = `${envPrefix}forge script script/InvoiceMandate.s.sol --sig ${shellQuote(sig)} ${args.map(q).join(' ')} --rpc-url ${rpc} --account ${account}`;
     return [`${base}    # simulate`, `${base} --broadcast`];
   };
-  // --chain: cast refuses to sign if the node at --rpc-url serves another chain (the id the operator asked for, checked
-  // against the node's eth_chainId before anything is printed).
+  // --chain: cast signs for this chain id (EIP-155); a node at --rpc-url that serves another chain rejects the
+  // transaction (e.g. -32003 "invalid chain id for signer"). The id is the one the operator asked for, checked against
+  // the node's eth_chainId before anything is printed.
   const cast = (sig: string, args: Arg[] = []) => `cast send ${q(v)} ${shellQuote(sig)}${args.length ? ` ${args.map(q).join(' ')}` : ''} --rpc-url ${q({ url: t.rpcUrl })} --chain ${q({ uint: t.chainId })} --account ${account}`;
   const notes: string[] = [];
   const noop = (title: string, why: string): OperatorPlan => ({ verdict: 'noop', title, forge: [], cast: '', expect: '', notes: [why] });
