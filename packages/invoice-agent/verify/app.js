@@ -35,12 +35,21 @@ function rows(dl, entries) {
   dl.closest('.card').hidden = dl.childElementCount === 0;
 }
 
+function visibleAnswer(answer, label) {
+  const prefix = `${label}: `;
+  if (!answer.startsWith(prefix)) return answer;
+  const rest = answer.slice(prefix.length);
+  return rest.charAt(0).toUpperCase() + rest.slice(1);
+}
+
 function render(v) {
   $('result').hidden = false;
   const badge = $('badge');
   badge.textContent = LABELS[v.state] ?? v.state;
   badge.dataset.state = v.state;
-  $('answer').textContent = v.answer;
+  // The badge already says the state: the visible answer drops a leading "<label>: " so the sentence is not shown
+  // twice (the full sentence still goes to the #status region, visually hidden, for screen readers).
+  $('answer').textContent = visibleAnswer(v.answer, badge.textContent);
   $('next').textContent = v.next;
   const link = v.explorer && /^https?:\/\//.test(v.explorer) ? v.explorer : undefined;
   $('explorer-link').hidden = !link;
