@@ -99,8 +99,11 @@ async function world(opts: { vault?: boolean } = {}) {
 }
 
 const invoice = (id: string): Invoice => ({ id, vendorId: 'acme', payTo: VENDOR, amount: '2', currency: 'tUSD8' });
-/** A deadline a little over one second ahead (whole unix seconds, like the signed field), valid at `checkRequest`. */
-const shortDeadline = () => Math.floor(Date.now() / 1000) + 2;
+/**
+ * A deadline four to five seconds ahead (whole unix seconds, like the signed field): valid at `checkRequest` and at an
+ * unhurried `after-sign` even on a slow CI runner; the RPC hold above then waits it out.
+ */
+const shortDeadline = () => Math.floor(Date.now() / 1000) + 5;
 
 describe('signTransfer: the request deadline is checked immediately before the signature', () => {
   it('a deadline in the past: RequestExpiredBeforeSigningError, no signature, nothing sent, nonce unchanged', async () => {
