@@ -44,6 +44,8 @@ jobs:
       - working-directory: packages/invoice-agent
         run: npm run demo:vault
       - working-directory: packages/invoice-agent
+        run: npm run demo:requests
+      - working-directory: packages/invoice-agent
         run: npm run session -- --rehearse
       # The same session through the InvoiceMandate vault. The vault call costs more gas than a transfer (Anvil prices
       # ~1 gwei): an explicit ceiling here; the default (0.0001) and the Aevum value are the owner's decision.
@@ -156,6 +158,41 @@ jobs:
       # ERC-8004 feedback anchored in settled invoices (vendored reference registries; our adapter and its tests).
       - working-directory: packages/invoice-agent/erc8004
         run: forge fmt --check src test script && forge test -vvv
+
+  # Static analysis of packages/invoice-agent's Solidity: the deployed InvoiceMandate (contracts/) and the ERC-8004
+  # adapter (erc8004/). Each directory's slither.config.json leaves out the dependencies (forge-std, the vendored
+  # OpenZeppelin / ERC-8004 code) and the detectors already triaged in packages/invoice-agent/SECURITY.md, and fails
+  # on any NEW finding of severity low or above. Slither is pinned; crytic-compile builds with the Foundry below.
+  slither:
+    name: Slither (invoice-agent)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check slither-analyzer==0.11.3 && solc-select install 0.8.24 && solc-select use 0.8.24
+      # The fail level is on the command line (--fail-low: exit non-zero on any finding of impact low or above), not only
+      # in the JSON's "fail_on" (which Slither applies only while the CLI value is its default). Slither 0.11.3 has no
+      # `--fail-on <level>` flag: --fail-low is its spelling. Checked locally with Slither 0.11.3 on a throwaway copy:
+      # a parameter shadowing a state variable (shadowing-local, low) → non-zero; informational findings only → 0.
+      - working-directory: packages/invoice-agent/contracts
+        run: slither . --config-file slither.config.json --fail-low
+      # erc8004/: our two sources, compiled with solc and the Foundry remappings, passed explicitly from
+      # `forge remappings` (so the @openzeppelin/, erc8004/ and invoice-mandate/ imports resolve without relying on
+      # crytic-compile reading foundry.toml for a solc build). Not the whole project: Slither 0.11.3 aborts on the
+      # vendored ERC1967Proxy's aliased import ("Contract OZProxy.ERC1967Proxy not found"), and the vendored code is out
+      # of scope anyway. src/Deploy8004.sol (a local deploy helper) is left out for that reason.
+      - working-directory: packages/invoice-agent/erc8004
+        run: |
+          REMAPS="$(forge remappings | tr '\n' ' ')"
+          slither src/SettledInvoiceFeedback.sol --compile-force-framework solc --solc-remaps "$REMAPS" --config-file slither.config.json --fail-low
+          slither src/LocalBootstrapUUPS.sol --compile-force-framework solc --solc-remaps "$REMAPS" --config-file slither.config.json --fail-low
 
   # Authorization guarantees on REAL local contracts (S8): each `*.anvil.ts`
   # suite starts its own Anvil and deploys the Foundry artifacts; the ones that

@@ -20,12 +20,13 @@
  */
 import type { Hex } from 'viem';
 import { formatEther } from 'viem';
-import { broadcast, fundsSource, GasCeilingError, isKnownToNode, nonces, receiptOf, signTransfer, transfersIn, type ChainConfig } from './chain.js';
+import { broadcast, fundsSource, GasCeilingError, isKnownToNode, nonces, receiptOf, RequestExpiredBeforeSigningError, signTransfer, transfersIn, type ChainConfig } from './chain.js';
 import { explainVaultRefusal, invoiceKeyOf, settledEventsIn, VaultRefusalError, vendorKey } from './vault.js';
 import { describeRule, explorerTx, judgeFinality, ruleFor } from './finality.js';
 import { formatUnits6, invoiceHash, toBaseUnits, type Invoice } from './invoice.js';
 import { OPEN_STATUSES, type Ledger, type PaymentRow } from './ledger.js';
 import { judgeInvoice, type Mandate } from './mandate.js';
+import { checkRequest, type SignedRequest } from './request.js';
 
 export type FailPoint = 'after-sign' | 'after-broadcast';
 
@@ -55,6 +56,8 @@ export interface Receipt {
   /** Paid through the operator's vault (`from` is then the vault) by this agent key. */
   vault?: string;
   agent?: string;
+  /** The vendor's signed payment request this payment was made for (present when the mandate names vendor.signer). */
+  request?: { digest: string; signature: string; signer: string; signed: SignedRequest };
 }
 
 export type Outcome =
@@ -104,17 +107,39 @@ export class InvoicePayer {
     o.ledger.bindContext({ chainId: o.chain.chainId, token: o.chain.token, payer: o.mandate.payer, ...(o.chain.vault ? { vault: o.chain.vault } : {}) });
   }
 
-  /** Invoices are handled one at a time (one nonce sequence, one ledger). */
-  submit(inv: Invoice): Promise<Outcome> {
-    const run = this.queue.then(() => this.handle(inv));
+  /**
+   * Invoices are handled one at a time (one nonce sequence, one ledger). `request`: the vendor's signed payment
+   * request (request.ts), required on EVERY submission, first or resend, when the mandate names `vendor.signer`.
+   */
+  submit(inv: Invoice, request?: unknown): Promise<Outcome> {
+    const run = this.queue.then(() => this.handle(inv, request));
     this.queue = run.catch(() => undefined);
     return run;
   }
 
-  private async handle(inv: Invoice): Promise<Outcome> {
+  private async handle(inv: Invoice, request?: unknown): Promise<Outcome> {
     const { ledger } = this.o;
     const hash = invoiceHash(inv);
     const existing = ledger.get(inv.id);
+    // Signed requests, before anything else (no ledger row is written on a refusal: the invoice number stays payable).
+    // On a resend of an invoice already signed or paid, an EXPIRED request still gets the original answer: nothing new
+    // is signed for it (the reconciliation only re-sends the bytes signed while the request was valid). checkRequest
+    // reports `request:expired` only after the domain, the signer and every signed field matched THIS invoice, so the
+    // exception never lets a request signed for another invoice through.
+    // The accepted request's expiry is checked again immediately before a NEW signature (signTransfer): the
+    // reconciliation, nonce and gas/fee reads below can outlast a short-lived request.
+    let signBefore: number | undefined;
+    if (this.o.mandate.vendor.signer) {
+      const v = await checkRequest(this.o.mandate, inv, request);
+      const alreadySigned = existing !== undefined && existing.status !== 'refused' && existing.invoice_hash === hash;
+      if (!v.ok && !(alreadySigned && v.rule === 'request:expired')) {
+        ledger.event(inv.id, 'request-refused', { rule: v.rule, ...(v.field ? { field: v.field } : {}) });
+        const note = alreadySigned ? ' A payment for this invoice id is already recorded by this agent; resubmit it with the signed request to get its state (it is never paid twice).' : '';
+        return { outcome: 'refused', invoiceId: inv.id, rule: v.rule, reason: v.reason + note, whatToDo: v.whatToDo };
+      }
+      if (v.ok && !alreadySigned) ledger.event(inv.id, 'request-accepted', { digest: v.digest, signature: v.request.signature, signer: v.signer, request: v.request });
+      if (v.ok) signBefore = Number(v.request.message.expiresAt);
+    }
     if (existing) {
       ledger.event(inv.id, 'resubmitted', { sameContent: existing.invoice_hash === hash });
       if (existing.invoice_hash !== hash) {
@@ -179,8 +204,19 @@ export class InvoicePayer {
     const nonce = await this.nextNonce();
     let signed;
     try {
-      signed = await signTransfer(this.o.chain, this.o.payerKey, inv.payTo, amount, nonce, inv.id);
+      signed = await signTransfer(this.o.chain, this.o.payerKey, inv.payTo, amount, nonce, inv.id, signBefore !== undefined ? { signBefore } : {});
     } catch (e) {
+      if (e instanceof RequestExpiredBeforeSigningError) {
+        // Like every request refusal: nothing signed, nothing sent, no nonce used, and NO ledger row (the invoice
+        // number stays payable; the `request-accepted` event above is not a row, so a resubmission is not "already signed").
+        const name = this.o.mandate.vendor.name;
+        ledger.event(inv.id, 'request-refused', { rule: 'request:expired', stage: 'before-signing', expiresAt: e.expiresAt });
+        return {
+          outcome: 'refused', invoiceId: inv.id, rule: 'request:expired',
+          reason: `The signed request expired at ${new Date(e.expiresAt * 1000).toISOString()} while the agent was preparing the payment; nothing was signed or sent.`,
+          whatToDo: `Ask ${name} for a new signed request for this invoice and resubmit the same invoice with it.`,
+        };
+      }
       if (e instanceof VaultRefusalError) {
         // The vault's own rules refused it at the gas estimate: nothing signed, nothing sent, no nonce used.
         const r = explainVaultRefusal(e, inv);
@@ -404,7 +440,19 @@ export class InvoicePayer {
       // The rule this payment was actually confirmed under (recorded in the ledger), not today's setting.
       confirmation: this.confirmedRule(row.invoice_id) ?? describeRule(ruleFor(this.o.chain)),
       ...this.explorerOf(row.tx_hash!),
+      ...this.requestOf(row.invoice_id),
     };
+  }
+
+  /** The request accepted for the transaction this row signed: the last `request-accepted` before its `signed` event. */
+  private requestOf(invoiceId: string): { request?: NonNullable<Receipt['request']> } {
+    const events = this.o.ledger.events(invoiceId);
+    const signedAt = events.findIndex((e) => e.event === 'signed');
+    const upTo = signedAt >= 0 ? events.slice(0, signedAt) : events;
+    const ev = upTo.filter((e) => e.event === 'request-accepted').pop();
+    if (!ev?.detail) return {};
+    const d = JSON.parse(ev.detail) as { digest: string; signature: string; signer: string; request: SignedRequest };
+    return { request: { digest: d.digest, signature: d.signature, signer: d.signer, signed: d.request } };
   }
 
   private async nextNonce(): Promise<number> {

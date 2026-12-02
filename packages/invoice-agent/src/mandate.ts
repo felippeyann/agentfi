@@ -3,16 +3,12 @@
  * how much per invoice and per day. Written by the operator (`ops mandate`), read by the agent;
  * the agent cannot change it.
  *
- * The limit check REUSES AgentFi's spend-policy evaluator (`evaluateUsdcSpend`,
- * packages/backend/src/services/policy/usdc-spend-policy.ts, written before the challenge): the
- * mandate is mapped to an AgentFi policy row (per-payment cap, daily limit, allowed recipient,
- * allowed token). tUSD8 has 6 decimals like USDC, so its base units are the evaluator's
- * micro-USD (1 tUSD8 counted as 1 USD, a demo convention). What is new here: the vendor identity
- * check, the mapping, and the plain-language refusals.
+ * The limit check (`judgeInvoice`) is written in this package and imports nothing from the rest of
+ * AgentFi: vendor, expiry, registered payee, per-invoice cap, daily limit, in that order, compared
+ * exactly in token base units (6 decimals). With a vault the chain enforces the same limits again.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { getAddress } from 'viem';
-import { evaluateUsdcSpend, type UsdcSpendPolicy } from '../../backend/src/services/policy/usdc-spend-policy.js';
 import { formatUnits6, toBaseUnits, type Invoice } from './invoice.js';
 
 export interface Mandate {
@@ -22,7 +18,11 @@ export interface Mandate {
   token: string;
   /** The agent's paying address. */
   payer: string;
-  vendor: { id: string; name: string; address: string };
+  /**
+   * `signer` (optional): the vendor's signing address. When set, the agent pays only an invoice that comes with a
+   * payment request signed by this key (EIP-712, src/request.ts); absent, the unsigned path of before is kept.
+   */
+  vendor: { id: string; name: string; address: string; signer?: string };
   /** Most the agent may pay on ONE invoice, in tUSD8 ("10"). */
   maxPerInvoice: string;
   /** Most the agent may pay in one UTC day, in tUSD8. */
@@ -42,8 +42,8 @@ export interface Mandate {
 const PLAIN_AMOUNT = /^\d{1,12}(\.\d{1,6})?$/;
 
 /**
- * Refuses a mandate that would silently weaken the authorization: the reused evaluator treats a
- * limit that is not a plain decimal (e.g. "1e1") as no limit, and an invalid date never expires.
+ * Refuses a mandate that would silently weaken the authorization: a limit that is not a plain
+ * decimal (e.g. "1e1") could be read as no limit, and an invalid date never expires.
  * Applied when the mandate is written and every time it is read.
  */
 export function validateMandate(m: Mandate): Mandate {
@@ -69,8 +69,14 @@ export function validateMandate(m: Mandate): Mandate {
   if (m.vault !== undefined && !/^[\x21-\x7e]{1,32}$/.test(m.vendor.id)) {
     bad(`vendor.id ${JSON.stringify(m.vendor.id)} must be 1-32 printable ASCII characters when the mandate names a vault (the vault stores it as bytes32)`);
   }
+  if (m.vendor.signer !== undefined && typeof m.vendor.signer !== 'string') bad('vendor.signer must be an address');
+  // The vendor's signing key must not be the agent's own key: the agent would then sign its own payment requests.
+  if (m.vendor.signer !== undefined && addr('vendor.signer', m.vendor.signer) === addr('payer', m.payer)) {
+    bad(`vendor.signer ${m.vendor.signer} is the agent's own paying key (payer): a request it signs itself proves nothing about the vendor`);
+  }
   return {
-    ...m, token: addr('token', m.token), payer: addr('payer', m.payer), vendor: { ...m.vendor, address: addr('vendor.address', m.vendor.address) },
+    ...m, token: addr('token', m.token), payer: addr('payer', m.payer),
+    vendor: { ...m.vendor, address: addr('vendor.address', m.vendor.address), ...(m.vendor.signer !== undefined ? { signer: addr('vendor.signer', m.vendor.signer) } : {}) },
     ...(m.vault !== undefined ? { vault: addr('vault', m.vault) } : {}),
   };
 }
@@ -81,18 +87,6 @@ export function loadMandate(path: string): Mandate {
 
 export function saveMandate(path: string, m: Mandate): void {
   writeFileSync(path, JSON.stringify(validateMandate(m), null, 2) + '\n');
-}
-
-/** The mandate as an AgentFi policy row, for `evaluateUsdcSpend`. */
-export function mandateAsPolicy(m: Mandate): UsdcSpendPolicy {
-  return {
-    active: true,
-    expiresAt: m.expiresAt ? new Date(m.expiresAt) : null,
-    maxValuePerTxUsd: m.maxPerInvoice,
-    maxDailyVolumeUsd: m.maxPerDay,
-    allowedTokens: [m.token],
-    allowedRecipients: [m.vendor.address],
-  };
 }
 
 export type Verdict =
@@ -113,34 +107,35 @@ export function judgeInvoice(m: Mandate, inv: Invoice, spentTodayUnits: bigint, 
     };
   }
   const amount = toBaseUnits(inv.amount);
-  const v = evaluateUsdcSpend(mandateAsPolicy(m), { amount, token: m.token, recipient: inv.payTo, spentTodayMicroUsd: spentTodayUnits, now });
-  if (v.allowed) return { allowed: true };
-  switch (v.rule) {
-    case 'allowedRecipients':
-      return {
-        allowed: false,
-        rule: 'payTo',
-        reason: `The invoice asks to be paid to ${inv.payTo}, which is not ${m.vendor.name}'s registered address ${m.vendor.address}. A changed bank detail is the classic invoice fraud.`,
-        whatToDo: `Confirm the new address with ${m.vendor.name} through a channel you already trust; only the operator can change the mandate.`,
-      };
-    case 'maxValuePerTxUsd':
-      return {
-        allowed: false,
-        rule: 'maxPerInvoice',
-        reason: `The invoice is for ${formatUnits6(amount)} tUSD8, above the ${m.maxPerInvoice} tUSD8 per invoice the operator approved.`,
-        whatToDo: 'Ask the operator to raise the limit, then resubmit the same invoice (it is judged again); the agent will not pay part of it.',
-      };
-    case 'maxDailyVolume':
-      return {
-        allowed: false,
-        rule: 'maxPerDay',
-        reason: `Paying ${formatUnits6(amount)} tUSD8 would exceed the ${m.maxPerDay} tUSD8 per day the operator approved (already committed today: ${formatUnits6(spentTodayUnits)}).`,
-        whatToDo: 'Resubmit the same invoice on another day (it is judged again), or ask the operator to raise the daily limit.',
-      };
-    case 'policyExpired':
-      // Reached only for an id this ledger does not hold as paid or in flight (those are answered from the ledger first).
-      return { allowed: false, rule: 'expired', reason: `The operator's mandate expired at ${m.expiresAt}.`, whatToDo: 'Ask the operator to renew the mandate. This refusal does not tell whether the invoice was paid elsewhere (another ledger; with a vault, npm run ops -- ask <id> reads the settlement).' };
-    default:
-      return { allowed: false, rule: v.rule, reason: v.reason, whatToDo: 'Ask the operator.' };
+  // The mandate always pays in its own token (m.token), so there is no token to check here.
+  if (m.expiresAt !== null && new Date(m.expiresAt) < now) {
+    // Reached only for an id this ledger does not hold as paid or in flight (those are answered from the ledger first).
+    return { allowed: false, rule: 'expired', reason: `The operator's mandate expired at ${m.expiresAt}.`, whatToDo: 'Ask the operator to renew the mandate. This refusal does not tell whether the invoice was paid elsewhere (another ledger; with a vault, npm run ops -- ask <id> reads the settlement).' };
   }
+  if (inv.payTo.toLowerCase() !== m.vendor.address.toLowerCase()) {
+    return {
+      allowed: false,
+      rule: 'payTo',
+      reason: `The invoice asks to be paid to ${inv.payTo}, which is not ${m.vendor.name}'s registered address ${m.vendor.address}. A changed bank detail is the classic invoice fraud.`,
+      whatToDo: `Confirm the new address with ${m.vendor.name} through a channel you already trust; only the operator can change the mandate.`,
+    };
+  }
+  // validateMandate guarantees both limits are plain decimals above 0 with at most 6 decimals: exact base units.
+  if (amount > toBaseUnits(m.maxPerInvoice)) {
+    return {
+      allowed: false,
+      rule: 'maxPerInvoice',
+      reason: `The invoice is for ${formatUnits6(amount)} tUSD8, above the ${m.maxPerInvoice} tUSD8 per invoice the operator approved.`,
+      whatToDo: 'Ask the operator to raise the limit, then resubmit the same invoice (it is judged again); the agent will not pay part of it.',
+    };
+  }
+  if (spentTodayUnits + amount > toBaseUnits(m.maxPerDay)) {
+    return {
+      allowed: false,
+      rule: 'maxPerDay',
+      reason: `Paying ${formatUnits6(amount)} tUSD8 would exceed the ${m.maxPerDay} tUSD8 per day the operator approved (already committed today: ${formatUnits6(spentTodayUnits)}).`,
+      whatToDo: 'Resubmit the same invoice on another day (it is judged again), or ask the operator to raise the daily limit.',
+    };
+  }
+  return { allowed: true };
 }

@@ -10,10 +10,17 @@
 //      at or below the node's finalized block.
 // The receipt only has to agree with both. A valid receipt for another invoice or another vault is "divergent".
 
+//
+// Version 2 adds `request`: the vendor's EIP-712 signed payment request the agent paid (verify/request.js). Checking
+// it is opt-in (`eip712` in checkReceipt; `--request` in the CLI); a version 1 receipt stays valid without it.
+
+import { checkSignedRequest, receiptRequest, requestProblems } from './request.js';
 import { isAddress, units6, verifyInvoice } from './verify.js';
 
 export const RECEIPT_FORMAT = 'agentfi.invoice-receipt';
+/** The version buildReceipt writes without a request; with one it writes RECEIPT_VERSION_SIGNED. */
 export const RECEIPT_VERSION = 1;
+export const RECEIPT_VERSION_SIGNED = 2;
 
 const lower = (a) => String(a).toLowerCase();
 const isHash = (h) => typeof h === 'string' && /^0x[0-9a-fA-F]{64}$/.test(h);
@@ -27,14 +34,14 @@ const VENDOR_ID = /^[\x21-\x7e]{1,32}$/;
  * payee is the one in the payment's own InvoiceSettled event (and its Transfer), not the vault's current mandate, so a
  * later change of the mandate does not change the receipt.
  */
-export function buildReceipt(v, { rpcUrl, issuedAt = new Date().toISOString() } = {}) {
+export function buildReceipt(v, { rpcUrl, issuedAt = new Date().toISOString(), request } = {}) {
   if (!v || v.state !== 'paid_verified' || !v.event || !v.transfer || !v.settlement || !v.finality) {
     throw new Error(`a receipt needs a paid_verified verdict; this one is ${v?.state ?? 'missing'}`);
   }
   const e = v.event, t = v.transfer, s = v.settlement, f = v.finality;
   return {
     format: RECEIPT_FORMAT,
-    version: RECEIPT_VERSION,
+    version: request ? RECEIPT_VERSION_SIGNED : RECEIPT_VERSION,
     note: 'A claim, not a proof: check it against your own invoice record and the chain (checkReceipt, read-only) before marking the invoice paid.',
     network: { chainId: v.chainId, caip2: `eip155:${v.chainId}` },
     vault: v.vault,
@@ -56,6 +63,9 @@ export function buildReceipt(v, { rpcUrl, issuedAt = new Date().toISOString() } 
     finality: { rule: 'finalized', finalizedBlockAtIssue: f.finalizedBlock },
     issued: { at: issuedAt, by: 'AgentFi invoice verification (read-only)', ...(rpcUrl ? { rpc: rpcUrl } : {}) },
     ...(v.explorer ? { explorer: v.explorer } : {}),
+    // `request`: the agent's accepted request ({ digest, signature, signed }, the agent receipt's `request`). Carried
+    // as given: checkReceipt verifies it against the chain and the vendor key in the consumer's record.
+    ...(request ? { request: receiptRequest(request) } : {}),
   };
 }
 
@@ -69,7 +79,8 @@ export function validateReceipt(r) {
   const p = [];
   if (!r || typeof r !== 'object') return { ok: false, problems: ['not a JSON object'] };
   if (r.format !== RECEIPT_FORMAT) p.push(`format is not "${RECEIPT_FORMAT}"`);
-  if (r.version !== RECEIPT_VERSION) p.push(`version ${JSON.stringify(r.version)} is not ${RECEIPT_VERSION}`);
+  if (r.version !== RECEIPT_VERSION && r.version !== RECEIPT_VERSION_SIGNED) p.push(`version ${JSON.stringify(r.version)} is not ${RECEIPT_VERSION} or ${RECEIPT_VERSION_SIGNED}`);
+  if (r.version === RECEIPT_VERSION_SIGNED) p.push(...requestProblems(r.request));
   if (!Number.isSafeInteger(r.network?.chainId) || r.network.chainId <= 0) p.push('network.chainId');
   if (!isAddress(r.vault)) p.push('vault');
   if (!isAddress(r.token)) p.push('token');
@@ -102,6 +113,8 @@ export function validateExpected(x) {
   if (!VENDOR_ID.test(x.vendorId ?? '')) p.push('vendorId');
   if (!isAddress(x.payee)) p.push('payee');
   if (!isUnits(x.amountUnits)) p.push('amountUnits');
+  // Optional; required to check a signed request: the vendor's signing address, from YOUR record (or the mandate).
+  if (x.vendorSigner !== undefined && !isAddress(x.vendorSigner)) p.push('vendorSigner');
   return { ok: p.length === 0, problems: p };
 }
 
@@ -181,7 +194,15 @@ async function evidenceForUnsettled(rpc, r, v, { bad, done }) {
  * your record, or a fact the node reports). Whether and when to check again is the CALLER's policy (the
  * accounts-payable example caps the attempts and then parks the delivery for a person); this function never loops.
  *
- * @param {{ rpc: (m: string, p?: unknown[]) => Promise<any>, receipt: any, expected: any }} o
+ *
+ * With `eip712` ({ hashTypedData, recoverTypedDataAddress }, e.g. viem's) the vendor's signed request is REQUIRED and
+ * checked last, after the payment itself checked out (verify/request.js). Two more results, both 'reject':
+ *   request_invalid   no request (a v1 receipt), malformed, a digest or signature that does not verify, or a signer
+ *                     other than `expected.vendorSigner` (required in your record for this check)
+ *   request_mismatch  a signed field (chain, vault, invoice id, vendor, payee, amount, token, invoice hash) differs
+ *                     from the payment on chain; `field` names it
+ *
+ * @param {{ rpc: (m: string, p?: unknown[]) => Promise<any>, receipt: any, expected: any, eip712?: { hashTypedData: Function, recoverTypedDataAddress: Function } }} o
  */
 export async function checkReceipt(o) {
   const checks = [];
@@ -194,10 +215,11 @@ export async function checkReceipt(o) {
 
   const ex = validateExpected(o.expected);
   if (!ex.ok) return done('invalid', `The expected invoice record is incomplete or malformed: ${ex.problems.join(', ')}.`);
+  if (o.eip712 && !o.expected.vendorSigner) return done('invalid', 'The expected invoice record has no vendorSigner: checking a signed request needs the vendor\'s signing address from your own record.');
   const rv = validateReceipt(o.receipt);
   if (!rv.ok) return done('invalid', `The receipt is malformed: ${rv.problems.join(', ')}.`);
   const r = o.receipt, x = o.expected;
-  ok(`receipt format ${RECEIPT_FORMAT} v${RECEIPT_VERSION}`);
+  ok(`receipt format ${RECEIPT_FORMAT} v${r.version}`);
 
   const differences = compareClaims(r, x);
   if (differences.length) {
@@ -244,6 +266,16 @@ export async function checkReceipt(o) {
     return done('mismatch', `The receipt does not describe the payment on chain (${vsChain.join('; ')}). Do not settle with this file; get a fresh receipt.`, { verdict: v });
   }
   ok(`the receipt names the payment on chain: tx ${v.event.txHash}, block ${v.finality.block}, InvoiceSettled log ${v.event.logIndex}, Transfer log ${v.transfer.logIndex}`);
+
+  // The vendor's signed request (opt-in): signed by the key in YOUR record, for exactly this payment.
+  if (o.eip712) {
+    const q = await checkSignedRequest({ receipt: r, verdict: v, expected: x, eip712: o.eip712 });
+    if (!q.ok) {
+      bad(`signed request: ${q.reason}`);
+      return done(q.state, `${q.state === 'request_mismatch' ? `The vendor did not sign this payment: ${q.field} differs` : `The signed request does not hold (${q.field})`}: ${q.reason}. Do not mark the invoice paid as a vendor-requested payment.`, { field: q.field, verdict: v });
+    }
+    ok(`signed request ${q.digest}: signed by the vendor key ${q.signer}; chain, vault, invoice, vendor, payee, amount, token and invoice hash match the payment`);
+  }
 
   return done('settle', `Paid: ${units6(BigInt(x.amountUnits))} to ${v.event.payTo} for "${x.invoiceId}" in transaction ${v.event.txHash}, block ${v.finality.block}, finalized (finalized block ${v.finality.finalizedBlock}). The invoice can be marked paid.`, {
     settlementId: settlementId(r),

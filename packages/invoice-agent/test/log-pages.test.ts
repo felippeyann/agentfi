@@ -8,9 +8,9 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { createPublicClient, createWalletClient, getAddress, http, type Hex } from 'viem';
@@ -22,6 +22,7 @@ import { Ledger } from '../src/ledger.js';
 import type { Mandate } from '../src/mandate.js';
 import { InvoicePayer } from '../src/payer.js';
 import { freePort } from './fixtures/free-port.js';
+import { foundryBin } from '../src/local-tools.js';
 
 describe('log pages: the rule', () => {
   it('1,000 blocks are one page; 1,001 are two; the page size is 1,000', () => {
@@ -105,9 +106,7 @@ const raw = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
 
 before(async () => {
-  const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
-  const home = join(homedir(), '.foundry', 'bin', exe);
-  anvil = spawn(existsSync(home) ? home : exe, ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
+  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
   for (let i = 0; i < 100; i++) {
     if (await raw('eth_chainId').then(() => true, () => false)) break;
     await new Promise((r) => setTimeout(r, 100));

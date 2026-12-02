@@ -4,9 +4,9 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
@@ -22,6 +22,7 @@ import { Ledger } from '../src/ledger.js';
 import { saveMandate, type Mandate } from '../src/mandate.js';
 import { InvoicePayer } from '../src/payer.js';
 import { freePort } from './fixtures/free-port.js';
+import { foundryBin } from '../src/local-tools.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = await freePort();
@@ -47,9 +48,7 @@ let pendingHash = '';
 const fingerprint = () => createHash('sha256').update(JSON.stringify({ rows: new Ledger(ledgerPath).all(), events: new Ledger(ledgerPath).events() })).digest('hex');
 
 before(async () => {
-  const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
-  const home = join(homedir(), '.foundry', 'bin', exe);
-  anvil = spawn(existsSync(home) ? home : exe, ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
+  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
   for (let i = 0; i < 100; i++) {
     if (await raw('eth_chainId').then(() => true, () => false)) break;
     await new Promise((r) => setTimeout(r, 100));

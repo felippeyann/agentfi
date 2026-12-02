@@ -17,10 +17,14 @@
  *   8. The agent restarts with a NEW, empty ledger and receives INV-001 again: the VAULT refuses it (AlreadySettled),
  *      nothing is signed; `ops ask INV-001` on that empty ledger answers paid_verified from the chain.
  *   9. The operator pauses the vault: INV-007 is refused by the chain; nothing moves.
+ *  10. The operator revokes the agent key (one transaction; `ops revoke` prints it) and lifts the pause: INV-007 is
+ *      refused by the chain (vault:NotAgent), the revoked key signs nothing; `ops status --vault` shows "agent NONE".
+ *  11. The operator names a NEW agent key (setMandate; `ops restore` prints it): the agent restarts with it and
+ *      INV-007 is paid; the revoked key is still refused.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { mkdtempSync, writeFileSync, appendFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPublicClient, createWalletClient, getAddress, http, type Hex } from 'viem';
@@ -29,8 +33,9 @@ import { balanceOf, makeChain, transfersFrom, type ChainConfig } from './chain.j
 import { INVOICE_MANDATE_ABI, INVOICE_MANDATE_BYTECODE } from './generated/invoice-mandate.js';
 import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from './generated/local-test-usd8.js';
 import { formatUnits6 } from './invoice.js';
+import { assertPortsFree, foundryBin } from './local-tools.js';
 import { saveMandate, type Mandate } from './mandate.js';
-import { vendorKey } from './vault.js';
+import { vaultErrorOf, vendorKey } from './vault.js';
 
 const VAULT_MODE = process.argv.includes('--vault');
 
@@ -41,6 +46,7 @@ const KEYS = {
   payer: '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d',
   vendor: '0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a',
   impostor: '0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6',
+  newAgent: '0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a',
 } as const;
 const addr = (k: Hex) => getAddress(privateKeyToAccount(k).address);
 const ANVIL_PORT = Number(process.env['DEMO_ANVIL_PORT'] ?? 8566);
@@ -64,12 +70,6 @@ const cleanup = () => children.forEach((c) => c.exitCode === null && c.kill());
 process.on('exit', cleanup);
 process.on('SIGINT', () => process.exit(130));
 
-function findAnvil(): string {
-  const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
-  const home = join(homedir(), '.foundry', 'bin', exe);
-  return existsSync(home) ? home : exe;
-}
-
 async function rpc(method: string, params: unknown[] = []) {
   const r = await fetch(RPC, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
   return ((await r.json()) as { result: unknown }).result;
@@ -86,10 +86,10 @@ async function waitFor(fn: () => Promise<boolean>, what: string, ms = 30_000) {
 
 const env = { INVOICE_RPC_URL: RPC, INVOICE_MANDATE: join(dir, 'mandate.json'), INVOICE_LEDGER: join(dir, 'ledger.sqlite') };
 
-async function startAgent(failAt?: string): Promise<ChildProcess> {
+async function startAgent(failAt?: string, key: Hex = KEYS.payer): Promise<ChildProcess> {
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
     cwd: PKG,
-    env: { ...process.env, ...env, INVOICE_PAYER_KEY: KEYS.payer, INVOICE_PORT: String(AGENT_PORT), ...(failAt ? { INVOICE_FAIL_AT: failAt } : { INVOICE_FAIL_AT: '' }) },
+    env: { ...process.env, ...env, INVOICE_PAYER_KEY: key, INVOICE_PORT: String(AGENT_PORT), ...(failAt ? { INVOICE_FAIL_AT: failAt } : { INVOICE_FAIL_AT: '' }) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   children.push(child);
@@ -141,7 +141,13 @@ async function main() {
   writeFileSync(transcript, '');
   out(`AgentFi × QDay — invoice payment demo${VAULT_MODE ? " through the InvoiceMandate vault" : ""} (LOCAL: Anvil chain ${CHAIN_ID}, LOCAL TEST token, demo data)`);
   out(`Working dir: ${dir}`);
-  const anvil = spawn(findAnvil(), ['--port', String(ANVIL_PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
+  // Its OWN chain and agent: never deploy onto, or talk to, something already listening on these ports.
+  await assertPortsFree([
+    { port: ANVIL_PORT, what: 'the demo\'s Anvil', env: 'DEMO_ANVIL_PORT' },
+    { port: AGENT_PORT, what: 'the demo\'s agent', env: 'DEMO_AGENT_PORT' },
+    { port: AGENT_PORT + 1, what: 'the second agent that must refuse to start (DEMO_AGENT_PORT + 1)', env: 'DEMO_AGENT_PORT' },
+  ]);
+  const anvil = spawn(foundryBin('anvil'), ['--port', String(ANVIL_PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
   children.push(anvil);
   await waitFor(async () => (await rpc('eth_chainId')) !== undefined, 'anvil');
 
@@ -300,10 +306,51 @@ async function main() {
     out(`  $ npm run ops -- ask INV-001   (on the empty ledger) → ${answer.state}: ${answer.answer}`);
     check(answer.state === 'paid_verified' && answer.receipt?.txHash === firstTx, '"was it paid?" answered from the vault alone: paid_verified, the original transaction');
 
-    out('\n9. The operator pauses the vault (instant revocation).');
+    out('\n9. The operator pauses the vault (an instant stop, one transaction).');
     await wait(await deployer.writeContract({ address: vault, abi: INVOICE_MANDATE_ABI, functionName: 'pause' }));
     show('INV-007, 1 tUSD8, while paused', await send(inv('INV-007', '1')));
     check((await transfersFrom(cfg, SOURCE)).length === 4, 'nothing moved while paused (still 4 transfers from the vault)');
+
+    out('\n10. Instant revocation: the operator revokes the agent key in ONE transaction (and lifts the pause, so only the revocation is at work).');
+    out("  What the operator runs: `ops revoke` reads the vault and prints the transaction; it never signs and never reads a key.");
+    out("  On Aevum the owner signs it with its own keystore (--account); here the demo signs the same call with Anvil's deployer key.");
+    check((await showOps('revoke', '--chain-id', String(CHAIN_ID), '--account', 'qday-operator')).code === 0, 'ops revoke printed the transaction (for chain 31337, checked against the node)');
+    const revoked = await wait(await deployer.writeContract({ address: vault, abi: INVOICE_MANDATE_ABI, functionName: 'revokeAgent' }));
+    await wait(await deployer.writeContract({ address: vault, abi: INVOICE_MANDATE_ABI, functionName: 'unpause' }));
+    out(`  revokeAgent() mined in block ${revoked.blockNumber} (${revoked.gasUsed} gas); unpause() mined after it.`);
+    const noncesBefore = await pub.getTransactionCount({ address: PAYER });
+    const afterRevoke = await send(inv('INV-007', '1'));
+    show('INV-007, 1 tUSD8, from the revoked agent (the agent process is still running)', afterRevoke);
+    check((afterRevoke as { rule?: string }).rule === 'vault:NotAgent' && (await pub.getTransactionCount({ address: PAYER })) === noncesBefore,
+      'refused by the chain itself (vault:NotAgent): the revoked key signed and sent nothing');
+    check((await transfersFrom(cfg, SOURCE)).length === 4, 'nothing moved (still 4 transfers from the vault)');
+    out('  Anyone can confirm it on-chain, without a key (on Aevum also on agentfi.cc/verify: the mandate block shows the agent and "paused"):');
+    await showOps('status', '--vault', vault, '--rpc', RPC, '--chain-id', String(CHAIN_ID));
+
+    out('\n11. The operator names a NEW agent key (setMandate: same vendor, payee and limits). The revoked key stays revoked.');
+    const NEW_AGENT = addr(KEYS.newAgent);
+    check((await showOps('restore', '--agent', NEW_AGENT, '--days', '30', '--chain-id', String(CHAIN_ID), '--account', 'qday-operator')).code === 0, 'ops restore printed the transaction');
+    const restoredAt = (await pub.getBlock()).timestamp;
+    await wait(await deployer.writeContract({
+      address: vault, abi: INVOICE_MANDATE_ABI, functionName: 'setMandate', args: [NEW_AGENT, vendorKey('acme'), VENDOR, 10_000_000, 50_000_000, Number(restoredAt + 30n * 86_400n)],
+    }));
+    await stopAgent(agent);
+    saveMandate(env.INVOICE_MANDATE, { ...mandate, payer: NEW_AGENT, approvedAt: new Date().toISOString() });
+    env.INVOICE_LEDGER = join(dir, 'new-agent-ledger.sqlite');
+    out(`  the agent's mandate file now names the new key ${NEW_AGENT}; the agent restarts with it (on a new ledger: a ledger is bound to its key).`);
+    agent = await startAgent(undefined, KEYS.newAgent);
+    const restored = await send(inv('INV-007', '1'));
+    show('INV-007 resubmitted to the new agent', restored);
+    const r11 = (restored as { outcome?: string; receipt?: { agent?: string; from?: string } });
+    check(r11.outcome === 'paid' && r11.receipt?.agent === NEW_AGENT && r11.receipt?.from === vault, 'paid from the vault, signed by the new agent');
+    let oldKeyRefusal = 'none';
+    try {
+      await pub.simulateContract({ account: PAYER, address: vault, abi: INVOICE_MANDATE_ABI, functionName: 'payInvoice', args: ['INV-008', vendorKey('acme'), VENDOR, 1_000_000n] });
+    } catch (e) {
+      oldKeyRefusal = vaultErrorOf(e)?.name ?? String(e);
+    }
+    check(oldKeyRefusal === 'NotAgent', `the revoked key is still refused by the vault (${oldKeyRefusal}), read-only eth_call`);
+    check((await transfersFrom(cfg, SOURCE)).length === 5 && (await balanceOf(cfg, SOURCE)) === 85_000_000n, 'vault: 5 transfers, balance 85');
   }
 
   await stopAgent(agent);

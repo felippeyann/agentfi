@@ -7,8 +7,7 @@
  * and the answer must be "cannot verify now". Touches no public network; uses Anvil's public keys.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPublicClient, createWalletClient, getAddress, http, type Hex } from 'viem';
@@ -18,6 +17,7 @@ import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from './generated/local
 import { Ledger } from './ledger.js';
 import { saveMandate } from './mandate.js';
 import { InvoicePayer } from './payer.js';
+import { foundryBin } from './local-tools.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env['FIXTURE_ANVIL_PORT'] ?? 8569);
@@ -31,9 +31,7 @@ async function main() {
   if (busy) throw new Error(`port ${PORT} already answers; set FIXTURE_ANVIL_PORT`);
   rmSync(DIR, { recursive: true, force: true });
   mkdirSync(DIR, { recursive: true });
-  const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
-  const home = join(homedir(), '.foundry', 'bin', exe);
-  const anvil = spawn(existsSync(home) ? home : exe, ['--port', String(PORT), '--chain-id', '31337', '--silent'], { stdio: 'ignore' });
+  const anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', '31337', '--silent'], { stdio: 'ignore' });
   process.on('exit', () => anvil.kill());
   process.on('SIGINT', () => process.exit(0));
   const chain = makeChain({ rpcUrl: RPC, chainId: 31337, token: '0x0000000000000000000000000000000000000000' });

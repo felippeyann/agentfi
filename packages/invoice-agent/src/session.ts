@@ -48,9 +48,8 @@
  * `ops verify` can be run again later. Exit 0: verified.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPublicClient, createWalletClient, getAddress, http, type Address, type Hex } from 'viem';
@@ -65,6 +64,7 @@ import { Ledger } from './ledger.js';
 import { saveMandate } from './mandate.js';
 import { DEFAULT_AEVUM_GAS_CEILING, preflight } from './preflight.js';
 import { settledEventsSince, settlementOf, vendorKey } from './vault.js';
+import { foundryBin, portInUse } from './local-tools.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -162,12 +162,10 @@ async function main(): Promise<number> {
     explorerUrl = null;
     payerKey = ANVIL.payer;
     vendor = ANVIL.vendor;
-    const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
-    const home = join(homedir(), '.foundry', 'bin', exe);
     // The rehearsal needs its OWN fresh chain: refuse a port where something already answers.
-    const busy = await fetch(rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' }).then(() => true, () => false);
-    if (busy) stop(`port ${ANVIL_PORT} already answers: the rehearsal needs its own fresh Anvil (--anvil-port N)`);
-    const anvil = spawn(existsSync(home) ? home : exe, ['--port', String(ANVIL_PORT), '--chain-id', '31337', '--block-time', '1', '--base-fee', '7', '--silent'], { stdio: 'ignore' });
+    // (Any listener counts, not only a JSON-RPC node: the same check as the demos, src/local-tools.ts.)
+    if (await portInUse(ANVIL_PORT)) stop(`port ${ANVIL_PORT} already answers: the rehearsal needs its own fresh Anvil (--anvil-port N)`);
+    const anvil = spawn(foundryBin('anvil'), ['--port', String(ANVIL_PORT), '--chain-id', '31337', '--block-time', '1', '--base-fee', '7', '--silent'], { stdio: 'ignore' });
     children.push(anvil);
     const chain = makeChain({ rpcUrl, chainId, token: '0x0000000000000000000000000000000000000000' });
     rehearsalClient = createPublicClient({ chain, transport: http(rpcUrl) });

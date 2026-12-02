@@ -7,8 +7,8 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { createPublicClient, createWalletClient, encodeAbiParameters, encodeErrorResult, encodeFunctionData, getAddress, http, toEventSelector, toFunctionSelector, type AbiEvent, type AbiFunction, type Hex } from 'viem';
@@ -23,6 +23,7 @@ import { FailPointError, InvoicePayer } from '../src/payer.js';
 import { vendorKey } from '../src/vault.js';
 import { decodeRevert, encodePayInvoice, encodeStringAndBytes32, encodeStringArg, ERRORS, rpcClient, SELECTORS, simulateResend, TOPICS, vendorBytes32, verifyInvoice, type Rpc } from '../verify/verify.js';
 import { freePort } from './fixtures/free-port.js';
+import { foundryBin } from '../src/local-tools.js';
 
 // VERIFY_PAGE_ANVIL_PORT pins the port (e.g. to inspect the chain); otherwise one the OS reports free.
 const PORT = Number(process.env['VERIFY_PAGE_ANVIL_PORT'] ?? (await freePort()));
@@ -38,9 +39,7 @@ const raw = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(RPC, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
 
 before(async () => {
-  const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
-  const home = join(homedir(), '.foundry', 'bin', exe);
-  anvil = spawn(existsSync(home) ? home : exe, ['--port', String(PORT), '--chain-id', '31337', '--silent'], { stdio: 'ignore' });
+  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', '31337', '--silent'], { stdio: 'ignore' });
   for (let i = 0; i < 100; i++) {
     if (await raw('eth_chainId').catch(() => undefined)) return;
     await new Promise((r) => setTimeout(r, 100));

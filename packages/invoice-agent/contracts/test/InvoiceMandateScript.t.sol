@@ -112,4 +112,74 @@ contract InvoiceMandateScriptTest is Test {
         (,,,,,, bytes32 vendor) = vault.mandate();
         assertEq(vendor, bytes32("vendor-2"));
     }
+
+    /// @dev The operator controls: pause, revoke, restore (setMandate), unpause, withdraw / withdrawTo, one call each.
+    function test_operatorControls_pauseRevokeRestoreUnpauseWithdraw() public {
+        vm.warp(1_795_000_000);
+        InvoiceMandate vault = script.deploy();
+        script.deposit(vault, 3e6);
+        script.setMandate(vault, agent, "vendor-1", payTo, 1e6, 2e6, 7);
+
+        script.pause(vault);
+        (,, bool paused,,,,) = vault.mandate();
+        assertTrue(paused, "paused");
+        vm.prank(agent);
+        vm.expectRevert(InvoiceMandate.MandatePaused.selector);
+        vault.payInvoice("INV-1", bytes32("vendor-1"), payTo, 1e6);
+
+        script.revokeAgent(vault);
+        (address a,,,,,,) = vault.mandate();
+        assertEq(a, address(0), "revoked");
+        script.unpause(vault);
+        vm.prank(agent);
+        vm.expectRevert(InvoiceMandate.NotAgent.selector);
+        vault.payInvoice("INV-1", bytes32("vendor-1"), payTo, 1e6);
+        vm.expectRevert(InvoiceMandate.NoAgent.selector);
+        script.revokeAgent(vault); // nothing left to revoke
+
+        address newAgent = makeAddr("new agent");
+        script.setMandate(vault, newAgent, "vendor-1", payTo, 1e6, 2e6, 7); // restore: a new key (or the same one)
+        vm.prank(agent);
+        vm.expectRevert(InvoiceMandate.NotAgent.selector);
+        vault.payInvoice("INV-1", bytes32("vendor-1"), payTo, 1e6);
+        vm.prank(newAgent);
+        vault.payInvoice("INV-1", bytes32("vendor-1"), payTo, 1e6);
+        assertEq(token.balanceOf(payTo), 1e6);
+
+        uint256 before = token.balanceOf(DEFAULT_SENDER);
+        script.withdraw(vault, 1e6);
+        assertEq(token.balanceOf(DEFAULT_SENDER), before + 1e6, "withdraw: to the operator");
+        address rescue = makeAddr("rescue");
+        script.withdrawTo(vault, rescue, 1e6);
+        assertEq(token.balanceOf(rescue), 1e6, "withdrawTo: to the chosen address");
+        assertEq(token.balanceOf(address(vault)), 0);
+    }
+
+    function test_operatorControls_refuseAVaultOfAnotherToken() public {
+        MockTUSD8 other = new MockTUSD8();
+        vm.store(address(other), bytes32(uint256(0)), bytes32(uint256(6)));
+        vm.prank(DEFAULT_SENDER);
+        InvoiceMandate foreign = new InvoiceMandate(ITUSD8(address(other)));
+        bytes memory wrong =
+            abi.encodeWithSelector(InvoiceMandateScript.WrongVault.selector, address(other), AEVUM_TUSD8);
+        vm.expectRevert(wrong);
+        script.pause(foreign);
+        vm.expectRevert(wrong);
+        script.unpause(foreign);
+        vm.expectRevert(wrong);
+        script.revokeAgent(foreign);
+        vm.expectRevert(wrong);
+        script.withdraw(foreign, 1);
+        vm.expectRevert(wrong);
+        script.withdrawTo(foreign, payTo, 1);
+    }
+
+    function test_operatorControls_refuseAnotherChain() public {
+        InvoiceMandate vault = script.deploy();
+        vm.chainId(1);
+        vm.expectRevert(abi.encodeWithSelector(InvoiceMandateScript.WrongChain.selector, 44005, 1));
+        script.pause(vault);
+        vm.expectRevert(abi.encodeWithSelector(InvoiceMandateScript.WrongChain.selector, 44005, 1));
+        script.revokeAgent(vault);
+    }
 }

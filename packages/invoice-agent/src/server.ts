@@ -2,7 +2,8 @@
  * The headless agent: an HTTP endpoint that receives invoices and answers with a receipt, a
  * refusal or a pending state.
  *
- *   POST /invoices        body: an invoice (see invoice.ts) → 200 { outcome, ... }
+ *   POST /invoices        body: an invoice (see invoice.ts), plus `request` (the vendor's signed payment request,
+ *                         request.ts; required when the mandate names vendor.signer) → 200 { outcome, ... }
  *   GET  /invoices/:id    the ledger row and its events
  *   GET  /health
  *
@@ -60,13 +61,16 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && req.url === '/invoices') {
       let body = '';
       for await (const chunk of req) body += chunk;
-      let invoice;
+      let invoice, request: unknown;
       try {
-        invoice = parseInvoice(JSON.parse(body));
+        const parsed = JSON.parse(body) as Record<string, unknown> | null;
+        invoice = parseInvoice(parsed);
+        // The vendor's signed payment request travels with the invoice (src/request.ts); judged by the payer.
+        request = parsed?.['request'];
       } catch (e) {
         return json(res, 400, { outcome: 'invalid', reason: e instanceof Error ? e.message : String(e) });
       }
-      return json(res, 200, await payer.submit(invoice));
+      return json(res, 200, await payer.submit(invoice, request));
     }
     return json(res, 404, { error: 'not found' });
   } catch (e) {
@@ -96,5 +100,5 @@ try {
 }
 
 server.listen(cfg.port, '127.0.0.1', () => {
-  console.log(`[agent] listening on http://127.0.0.1:${cfg.port} · payer ${cfg.mandate.payer} · vendor ${cfg.mandate.vendor.name} ${cfg.mandate.vendor.address} · ≤ ${cfg.mandate.maxPerInvoice} tUSD8/invoice${cfg.failAt ? ` · FAIL_AT=${cfg.failAt}` : ''}`);
+  console.log(`[agent] listening on http://127.0.0.1:${cfg.port} · payer ${cfg.mandate.payer} · vendor ${cfg.mandate.vendor.name} ${cfg.mandate.vendor.address} · ≤ ${cfg.mandate.maxPerInvoice} tUSD8/invoice · ${cfg.mandate.vendor.signer ? `signed requests required (signer ${cfg.mandate.vendor.signer})` : 'unsigned invoices accepted (no vendor.signer)'}${cfg.failAt ? ` · FAIL_AT=${cfg.failAt}` : ''}`);
 });
