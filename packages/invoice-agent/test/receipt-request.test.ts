@@ -172,4 +172,26 @@ describe('receipt v2: the signed payment request', () => {
     const v1style = run('r.json');
     assert.equal(v1style.status, 0, 'without --request the same file settles as before');
   });
+
+  it('the CLI: a record naming vendorSigner checked without --request warns on stderr (exit code unchanged); no warning with --request or without vendorSigner (B3)', async () => {
+    const w = await world();
+    const dir = mkdtempSync(join(tmpdir(), 'invoice-agent-rr-warn-'));
+    writeFileSync(join(dir, 'r.json'), JSON.stringify(await w.receiptFor('INV-A', w.a)));
+    writeFileSync(join(dir, 'x.json'), JSON.stringify(w.expected('INV-A', '2000000')));
+    writeFileSync(join(dir, 'plain.json'), JSON.stringify({ ...w.expected('INV-A', '2000000'), vendorSigner: undefined }));
+    const run = (expect: string, ...extra: string[]) =>
+      spawnSync(process.execPath, [join(PKG, 'scripts', 'check-receipt.mjs'), '--receipt', join(dir, 'r.json'), '--expect', join(dir, expect), '--rpc', RPC, ...extra], { encoding: 'utf8', cwd: PKG });
+    const WARNING = /this record names a vendor signer; run with --request to check the signed request/;
+    const silent = run('x.json');
+    assert.equal(silent.status, 0, 'the exit code is unchanged: existing consumers keep working');
+    assert.match(silent.stdout, /^SETTLE/);
+    assert.match(silent.stderr, WARNING);
+    assert.doesNotMatch(silent.stdout, WARNING, 'the warning goes to stderr only');
+    const checked = run('x.json', '--request');
+    assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+    assert.doesNotMatch(checked.stderr, WARNING);
+    const plain = run('plain.json');
+    assert.equal(plain.status, 0, plain.stdout + plain.stderr);
+    assert.doesNotMatch(plain.stderr, WARNING, 'a record without vendorSigner: nothing to warn about');
+  });
 });
