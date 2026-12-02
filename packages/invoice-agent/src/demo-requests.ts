@@ -249,7 +249,7 @@ async function main() {
   const rejected = await run(['scripts/check-receipt.mjs', '--receipt', tamperedPath, '--expect', expectedPath, '--rpc', RPC, '--request']);
   out(`  $ npm run receipt:check -- --receipt INV-101.tampered.json (request.message.amount edited to 9000000) … --request → exit ${rejected.code}`);
   for (const l of rejected.stdout.trim().split('\n').slice(0, 3)) out(`    ${l}`);
-  check(rejected.code === 4 && /REQUEST_INVALID/.test(rejected.stdout), 'a tampered signed field is rejected (exit 4), naming the field');
+  check(rejected.code === 4 && /REQUEST_INVALID/.test(rejected.stdout) && /field: signer/.test(rejected.stdout), 'a tampered signed field is rejected (exit 4, REQUEST_INVALID, field: signer): the edited request no longer recovers to the vendor\'s key');
 
   out(`\n${failures === 0 ? 'OK: every invariant held.' : `FAILED: ${failures} invariant(s) broken.`}`);
   out(`Transcript: ${transcript}`);

@@ -5,7 +5,8 @@
  * Anvil's unlocked operator account), and `ops status --vault` must then show the new on-chain state; the agent's
  * payment is refused while revoked (vault:NotAgent, nothing signed) and paid again once an agent is restored.
  *
- * Run: npm test (in packages/invoice-agent). Needs `anvil` and `cast` on PATH or in ~/.foundry/bin.
+ * Run: npm test (in packages/invoice-agent). Needs `anvil` and `cast`, found by `src/local-tools.ts foundryBin` in this
+ * order: `ANVIL_PATH` / `CAST_PATH` (an explicit binary), then the first match on PATH, then ~/.foundry/bin.
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
