@@ -20,7 +20,7 @@
  */
 import type { Hex } from 'viem';
 import { formatEther } from 'viem';
-import { broadcast, fundsSource, GasCeilingError, isKnownToNode, nonces, receiptOf, signTransfer, transfersIn, type ChainConfig } from './chain.js';
+import { broadcast, fundsSource, GasCeilingError, isKnownToNode, nonces, receiptOf, RequestExpiredBeforeSigningError, signTransfer, transfersIn, type ChainConfig } from './chain.js';
 import { explainVaultRefusal, invoiceKeyOf, settledEventsIn, VaultRefusalError, vendorKey } from './vault.js';
 import { describeRule, explorerTx, judgeFinality, ruleFor } from './finality.js';
 import { formatUnits6, invoiceHash, toBaseUnits, type Invoice } from './invoice.js';
@@ -126,6 +126,9 @@ export class InvoicePayer {
     // is signed for it (the reconciliation only re-sends the bytes signed while the request was valid). checkRequest
     // reports `request:expired` only after the domain, the signer and every signed field matched THIS invoice, so the
     // exception never lets a request signed for another invoice through.
+    // The accepted request's expiry is checked again immediately before a NEW signature (signTransfer): the
+    // reconciliation, nonce and gas/fee reads below can outlast a short-lived request.
+    let signBefore: number | undefined;
     if (this.o.mandate.vendor.signer) {
       const v = await checkRequest(this.o.mandate, inv, request);
       const alreadySigned = existing !== undefined && existing.status !== 'refused' && existing.invoice_hash === hash;
@@ -135,6 +138,7 @@ export class InvoicePayer {
         return { outcome: 'refused', invoiceId: inv.id, rule: v.rule, reason: v.reason + note, whatToDo: v.whatToDo };
       }
       if (v.ok && !alreadySigned) ledger.event(inv.id, 'request-accepted', { digest: v.digest, signature: v.request.signature, signer: v.signer, request: v.request });
+      if (v.ok) signBefore = Number(v.request.message.expiresAt);
     }
     if (existing) {
       ledger.event(inv.id, 'resubmitted', { sameContent: existing.invoice_hash === hash });
@@ -200,8 +204,19 @@ export class InvoicePayer {
     const nonce = await this.nextNonce();
     let signed;
     try {
-      signed = await signTransfer(this.o.chain, this.o.payerKey, inv.payTo, amount, nonce, inv.id);
+      signed = await signTransfer(this.o.chain, this.o.payerKey, inv.payTo, amount, nonce, inv.id, signBefore !== undefined ? { signBefore } : {});
     } catch (e) {
+      if (e instanceof RequestExpiredBeforeSigningError) {
+        // Like every request refusal: nothing signed, nothing sent, no nonce used, and NO ledger row (the invoice
+        // number stays payable; the `request-accepted` event above is not a row, so a resubmission is not "already signed").
+        const name = this.o.mandate.vendor.name;
+        ledger.event(inv.id, 'request-refused', { rule: 'request:expired', stage: 'before-signing', expiresAt: e.expiresAt });
+        return {
+          outcome: 'refused', invoiceId: inv.id, rule: 'request:expired',
+          reason: `The signed request expired at ${new Date(e.expiresAt * 1000).toISOString()} while the agent was preparing the payment; nothing was signed or sent.`,
+          whatToDo: `Ask ${name} for a new signed request for this invoice and resubmit the same invoice with it.`,
+        };
+      }
       if (e instanceof VaultRefusalError) {
         // The vault's own rules refused it at the gas estimate: nothing signed, nothing sent, no nonce used.
         const r = explainVaultRefusal(e, inv);

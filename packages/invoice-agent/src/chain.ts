@@ -188,6 +188,16 @@ export class GasCeilingError extends Error {
   }
 }
 
+/**
+ * Thrown BEFORE signing when the vendor's signed request (request.ts) expired while the transaction was being prepared
+ * (the nonce, gas and fee reads can outlast a short-lived request). Nothing was signed or sent.
+ */
+export class RequestExpiredBeforeSigningError extends Error {
+  constructor(public expiresAt: number) {
+    super(`the signed request expired at ${new Date(expiresAt * 1000).toISOString()} while the payment was being prepared: not signed, not sent`);
+  }
+}
+
 /** Counters for tests and the operator's evidence: signatures produced by this process. */
 export const signingStats = { signatures: 0, ceilingRefusals: 0 };
 
@@ -198,8 +208,10 @@ export const signingStats = { signatures: 0, ceilingRefusals: 0 };
  * Immediately before signing, the EFFECTIVE fields of the prepared transaction (its gas limit and its
  * maxFeePerGas, or gasPrice for a legacy one) are multiplied and compared with `cfg.maxGasCostWei`:
  * above it, GasCeilingError and no signature.
+ * `opts.signBefore` (unix seconds): the accepted signed request's `expiresAt`. Checked last, immediately before the
+ * signature, with the same comparison as `checkRequest`: expired → RequestExpiredBeforeSigningError and no signature.
  */
-export async function signTransfer(cfg: ChainConfig, payerKey: Hex, to: string, amount: bigint, nonce: number, invoiceId?: string): Promise<SignedTransfer> {
+export async function signTransfer(cfg: ChainConfig, payerKey: Hex, to: string, amount: bigint, nonce: number, invoiceId?: string, opts: { signBefore?: number } = {}): Promise<SignedTransfer> {
   await assertNodeChain(cfg);
   const account = privateKeyToAccount(payerKey);
   const plan = await planTransfer(cfg, account.address, to, amount, invoiceId);
@@ -237,6 +249,7 @@ export async function signTransfer(cfg: ChainConfig, payerKey: Hex, to: string, 
     signingStats.ceilingRefusals++;
     throw new GasCeilingError(maxCost, cfg.maxGasCostWei, r.gas!, r.maxFeePerGas!);
   }
+  if (opts.signBefore !== undefined && opts.signBefore * 1000 <= Date.now()) throw new RequestExpiredBeforeSigningError(opts.signBefore);
   const raw = await account.signTransaction(request as never);
   signingStats.signatures++;
   return { raw, hash: keccak256(raw), nonce, maxCostWei: maxCost, maxFeePerGas: r.maxFeePerGas!, maxPriorityFeePerGas: r.maxPriorityFeePerGas!, suggestedPriorityFeePerGas: plan.suggestedPriorityFeePerGas };
