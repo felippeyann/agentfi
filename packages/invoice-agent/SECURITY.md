@@ -105,7 +105,8 @@ slither src/LocalBootstrapUUPS.sol --compile-force-framework solc --config-file 
 same reason `src/Deploy8004.sol` (a local deploy helper that imports it) is not analysed.
 
 Each directory's `slither.config.json` leaves out the dependencies and the detectors triaged below, and fails on any
-other finding of severity low or above (CI job *Slither (invoice-agent)*). Excluding a whole detector is coarse: it also
+other finding of severity low or above (CI job *Slither (invoice-agent)*, added in this branch: it runs locally as
+above, and in CI once the branch is pushed). Excluding a whole detector is coarse: it also
 hides a future finding of the same kind in these files. For `InvoiceMandate` that cannot happen (its source cannot
 change); for the adapter, a change to its source should be re-run without the exclusions.
 
