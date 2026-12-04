@@ -1,0 +1,76 @@
+{
+  "format": "agentfi.invoice-receipt",
+  "version": 2,
+  "note": "A claim, not a proof: check it against your own invoice record and the chain (checkReceipt, read-only) before marking the invoice paid.",
+  "network": {
+    "chainId": 44005,
+    "caip2": "eip155:44005"
+  },
+  "vault": "0xA0BfD474378bB8F7Ee96294313a3832B26f4D7A3",
+  "token": "0x456569838f1d43009a91eba4263147afd7233483",
+  "invoice": {
+    "id": "QDAY-2026-12-04-001",
+    "vendorId": "vendor-1",
+    "vendorBytes32": "0x76656e646f722d31000000000000000000000000000000000000000000000000",
+    "invoiceKey": "0x78c3857d96444f64da2f63a113f3c53fcffc8c4648a9ae69de77f4903ea19f98"
+  },
+  "payee": "0x46fbcbba2b425adfb958507f5f341fcc4932c530",
+  "amount": {
+    "units": "1000000",
+    "decimals": 6,
+    "display": "1"
+  },
+  "payment": {
+    "txHash": "0x536b8049938f8b854d249398421aaf98630f46e21dc930ab14ec35756a54a8bf",
+    "blockNumber": 4862983,
+    "blockHash": "0x179b1118e070bda6b27000c630ae66e8c455f2096165cb8b5172b185b861041e",
+    "blockTime": "2026-12-04T14:31:01.000Z",
+    "agent": "0x7ca8b7704a214b9c129c166c80b5edb28500dbc8",
+    "events": [
+      {
+        "name": "InvoiceSettled",
+        "address": "0xA0BfD474378bB8F7Ee96294313a3832B26f4D7A3",
+        "logIndex": 0
+      },
+      {
+        "name": "Transfer",
+        "address": "0x456569838f1d43009a91eba4263147afd7233483",
+        "logIndex": 1,
+        "from": "0xA0BfD474378bB8F7Ee96294313a3832B26f4D7A3",
+        "to": "0x46fbcbba2b425adfb958507f5f341fcc4932c530",
+        "value": "1000000"
+      }
+    ]
+  },
+  "finality": {
+    "rule": "finalized",
+    "finalizedBlockAtIssue": 4867321
+  },
+  "issued": {
+    "at": "2026-12-04T17:09:12.050Z",
+    "by": "AgentFi invoice verification (read-only)",
+    "rpc": "https://rpc-test.qday.info"
+  },
+  "explorer": "https://explorer-test.qday.info/tx/0x536b8049938f8b854d249398421aaf98630f46e21dc930ab14ec35756a54a8bf",
+  "request": {
+    "format": "agentfi.payment-request",
+    "digest": "0x958e8072f4be82b7775826192ce56a42a9268601e95c1a43cb366844bf13157a",
+    "signature": "0xc159f798f11baf8c112f2075fbd3c1580a30f81da31836005b75155a438d9a295f25b3b02a9b8b2ca57e5a0ecf580e236bce78fc0a93f58f9caf90d9e19a2b891b",
+    "domain": {
+      "name": "AgentFi Invoice Payment Request",
+      "version": "1",
+      "chainId": 44005,
+      "verifyingContract": "0xA0BfD474378bB8F7Ee96294313a3832B26f4D7A3"
+    },
+    "message": {
+      "invoiceId": "QDAY-2026-12-04-001",
+      "invoiceHash": "0xb0ec4be28167b8a60812fc9119d03101c0a3fc547b6924c6d3d76454adf3610c",
+      "vendorId": "vendor-1",
+      "payTo": "0x46fbCbbA2b425AdFB958507F5F341FCc4932C530",
+      "amount": "1000000",
+      "token": "0x456569838f1d43009A91ebA4263147Afd7233483",
+      "expiresAt": "1796405100",
+      "nonce": "0x7ca2b03c1d2fc00cf1854b09192b411a9bf270acb7082c1b12bafce3d69ee2c8"
+    }
+  }
+}
