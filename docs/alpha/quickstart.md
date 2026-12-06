@@ -27,7 +27,7 @@ Every command in this guide is labelled with one of three modes. They are not in
 | Network egress | HTTPS to a **public read-only RPC** of Base Sepolia (default `https://sepolia.base.org`). The fork reads state from it; nothing is written to it. | `npm run alpha:demo -- --check` |
 | Free ports | 8547 (Anvil), 3157 (API), 5432 (Postgres), 6379 (Redis). | the same check |
 
-Install Foundry (provides `anvil`) from <https://book.getfoundry.sh/getting-started/installation>. The demo finds `anvil` on `PATH` or in `~/.foundry/bin`. After the installer, `foundryup` is usually **not** on `PATH` yet: run `export PATH="$HOME/.foundry/bin:$PATH"` and then `foundryup --install 1.7.1` (or `~/.foundry/bin/foundryup --install 1.7.1`; the Linux rehearsal used exactly this).
+Install Foundry (provides `anvil`) from <https://book.getfoundry.sh/getting-started/installation>. The demo finds `anvil` on `PATH` or in `~/.foundry/bin`. After the installer, `foundryup` is usually **not** on `PATH` yet: run `export PATH="$HOME/.foundry/bin:$PATH"` (PowerShell 7: `$env:PATH = "$env:USERPROFILE\.foundry\bin;$env:PATH"`) and then `foundryup --install 1.7.1` (or `~/.foundry/bin/foundryup --install 1.7.1`; the Linux rehearsal used exactly this).
 
 **Postgres and Redis without Docker** (what the Linux rehearsal did; not run on Windows). Only Postgres **16** was tested (on Debian 12 it comes from the PGDG apt repository, not the default one); 15 was not tried. The demo creates and resets its own database, so the role needs `CREATEDB` (or superuser): `CREATE ROLE agentfi LOGIN PASSWORD 'agentfi' CREATEDB;`. Start Redis bound to loopback only (`redis-server --bind 127.0.0.1`).
 
