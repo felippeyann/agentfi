@@ -3,11 +3,11 @@
 [![Status: developer alpha](https://img.shields.io/badge/status-developer%20alpha-orange.svg)](#status-and-limits)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-Website: [agentfi.cc](https://agentfi.cc) · [Run the local demo](docs/alpha/quickstart.md) · [Send feedback](docs/feedback.md)
+Website: [agentfi.cc](https://agentfi.cc) · [Run the local demo](docs/alpha/quickstart.md) · [Quickest run, no database](#quickest-run-no-database) · [Send feedback](docs/feedback.md)
 
 **Spend controls and a payment ledger for AI agents that buy paid APIs and services.** AgentFi is a self-hosted, headless API and [MCP](packages/mcp-server/README.md) layer: your agent pays an [x402](https://www.x402.org) (HTTP 402) resource under rules you set, the budget is enforced before anything is signed, payment and delivery are recorded separately, and payments whose outcome is uncertain are reconciled against the chain.
 
-> **QDay Aevum Builder Challenge.** The challenge entry is the invoice agent in [`packages/invoice-agent`](packages/invoice-agent/README.md): an agent pays a vendor's invoice in tUSD8 under an operator's mandate, at most once per invoice id, through an on-chain vault, with a receipt anyone can check without a wallet. One public payment was made on Aevum Testnet (chain 44005, test tokens). Start at [its README](packages/invoice-agent/README.md#for-a-reviewer-where-each-answer-is). From the rest of this repository it reuses one function, AgentFi's spend-policy evaluator `evaluateUsdcSpend` (and, for its contract tests only, the forge-std submodule).
+> **QDay Aevum Builder Challenge.** The challenge entry is the invoice agent in [`packages/invoice-agent`](packages/invoice-agent/README.md): an agent pays a vendor's invoice in tUSD8 under an operator's mandate, at most once per invoice id, through an on-chain vault, with a receipt anyone can check without a wallet. Public payments were made on Aevum Testnet in two sessions (24 Nov and 4 Dec 2026; chain 44005, test tokens), the second with vendor-signed requests, a revocation and a restore, and a manual second payment reverted by the vault. Start at [its README](packages/invoice-agent/README.md#for-a-reviewer-where-each-answer-is). It imports no other code from this repository (until 1 Dec 2026 it reused AgentFi's spend-policy evaluator `evaluateUsdcSpend`; its contract tests use the forge-std submodule).
 
 > **Developer alpha.** It runs locally, on your machine. We do not offer a hosted service. Apart from the QDay vault above (Aevum Testnet only), this alpha deploys and uses no contracts on a public network (legacy contracts from earlier versions exist on Base mainnet; do not use them), and everything x402 was demonstrated on a **local Anvil fork of Base Sepolia**, not on a public testnet and not on mainnet. Do not point it at funds you care about.
 
@@ -62,7 +62,13 @@ Refusals before signing (`402 BUDGET_EXCEEDED`, `403 POLICY_VIOLATION`, `400 INV
 
 ## Quickstart
 
-Start at **[docs/alpha/quickstart.md](docs/alpha/quickstart.md)**. Every run is labelled with one of three modes so a demo is never mistaken for a public transaction:
+### Quickest run, no database
+
+Node 22.13+ and Foundry `anvil` (verified with 1.7.1); no Docker, database, key or network. From the repository root: `npm ci`, then `npm run qday:demo` (the invoice agent paying, crashing and recovering on a local chain; about 40 s, ends with `OK: every invariant held.`). More in [packages/invoice-agent](packages/invoice-agent/README.md#run-it).
+
+### The x402 alpha
+
+Start at **[docs/alpha/quickstart.md](docs/alpha/quickstart.md)** (needs Postgres 16 and Redis 7, for example with Docker). Every run is labelled with one of three modes so a demo is never mistaken for a public transaction:
 
 | Mode | What it is |
 |---|---|
