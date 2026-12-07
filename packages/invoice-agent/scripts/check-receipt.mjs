@@ -6,7 +6,8 @@
 // "vendorSigner" address in your record, every signed field equal to the payment on chain. Without --request, a record
 // that names "vendorSigner" prints a warning on stderr (the request is not checked; the exit code is unchanged).
 // Exit code: 0 settle, 2 reject (divergent, not_paid, mismatch, invalid), 3 retry (pending, inconclusive),
-// 4 the signed request does not hold (request_invalid, request_mismatch; only with --request).
+// 4 the signed request does not hold (request_invalid, request_mismatch; only with --request),
+// 1 a caller error (usage, or an input file that cannot be read or is not JSON): never a decision.
 import { readFileSync } from 'node:fs';
 import { hashTypedData, recoverTypedDataAddress } from 'viem';
 import { checkReceipt } from '../verify/receipt.js';
@@ -22,7 +23,7 @@ const readJson = (path, what) => {
     return JSON.parse(readFileSync(path, 'utf8'));
   } catch (e) {
     console.error(`cannot read ${what} ${path}: ${e.message}`);
-    process.exit(2);
+    process.exit(1); // caller error (an unreadable file or one that is not JSON), never a reject: 2 is reserved for a decision
   }
 };
 
@@ -30,7 +31,7 @@ const receiptPath = arg('receipt');
 const expectPath = arg('expect');
 if (!receiptPath || !expectPath) {
   console.error('usage: npm run receipt:check -- --receipt <file.json> --expect <expected.json> [--rpc <url>] [--request]');
-  process.exit(2);
+  process.exit(1); // usage error: a caller error, not a reject
 }
 const rpcUrl = arg('rpc') ?? DEFAULTS.rpcUrl;
 const withRequest = process.argv.includes('--request');
