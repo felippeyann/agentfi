@@ -22,7 +22,7 @@ const readJson = (path, what) => {
     return JSON.parse(readFileSync(path, 'utf8'));
   } catch (e) {
     console.error(`cannot read ${what} ${path}: ${e.message}`);
-    process.exit(2);
+    process.exit(1); // caller error (an unreadable file or one that is not JSON), never a reject: 2 is reserved for a decision
   }
 };
 
@@ -30,7 +30,7 @@ const receiptPath = arg('receipt');
 const expectPath = arg('expect');
 if (!receiptPath || !expectPath) {
   console.error('usage: npm run receipt:check -- --receipt <file.json> --expect <expected.json> [--rpc <url>] [--request]');
-  process.exit(2);
+  process.exit(1); // usage error: a caller error, not a reject
 }
 const rpcUrl = arg('rpc') ?? DEFAULTS.rpcUrl;
 const withRequest = process.argv.includes('--request');
