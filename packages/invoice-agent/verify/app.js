@@ -1,6 +1,6 @@
 // The page's UI: reads the form (or the URL: ?vault=…&invoice=…&rpc=…&chain=…&tx=…), runs verify.js, renders the
 // verdict with textContent only (nothing from the chain or the URL is ever parsed as HTML).
-import { DEFAULTS, describeSimCall, rpcClient, simulateResend, units6, verifyInvoice } from './verify.js';
+import { DEFAULTS, describeSimCall, mandateExpiryLabel, rpcClient, simulateResend, units6, verifyInvoice } from './verify.js';
 import { buildReceipt } from './receipt.js';
 
 const $ = (id) => document.getElementById(id);
@@ -58,7 +58,7 @@ function render(v) {
   rows($('mandate'), m ? [
     ['current vendor', m.vendor], ['pays only', m.payTo], ['agent', m.agent], ['operator', m.operator], ['token', m.token],
     ['cap per invoice', `${m.maxPerInvoice} tUSD8`], ['daily limit', `${m.maxPerDay} tUSD8 (UTC day)`],
-    ['expires', m.expiresAt ? new Date(m.expiresAt * 1000).toISOString() : 'not set'], ['paused', m.paused ? 'YES' : 'no'],
+    ['expires', mandateExpiryLabel(m.expiresAt)], ['paused', m.paused ? 'YES' : 'no'],
   ] : []);
   const s = v.settlement;
   rows($('settlement'), s ? [['settled', s.settled ? 'yes' : 'no'], ...(s.settled ? [['vendor', s.vendor], ['amount', `${s.amount} tUSD8`], ['block', s.blockNumber], ['agent', s.agent]] : []), ['invoice key', s.invoiceKey]] : []);

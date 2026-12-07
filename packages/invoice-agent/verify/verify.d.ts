@@ -28,6 +28,8 @@ export function bytes32ToAscii(h: string): string;
 export function encodeStringAndBytes32(s: string, b32: string): string;
 export function vendorBytes32(id: string): string;
 export function units6(v: bigint): string;
+/** The mandate card's "expires" value: the ISO time, with "(expired: …)" when it is at or before `nowMs`; "not set" for 0. */
+export function mandateExpiryLabel(expiresAt: number, nowMs?: number): string;
 export function rpcClient(url: string, fetchImpl?: typeof fetch): Rpc;
 export const ERRORS: { readonly [selector: string]: { readonly name: string; readonly args: readonly ('bytes32' | 'uint256' | 'address')[] } };
 export const RESEND_OFFSET: number;
