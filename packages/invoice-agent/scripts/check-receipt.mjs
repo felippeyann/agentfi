@@ -49,6 +49,7 @@ console.log(`${result.state.toUpperCase()} (decision: ${result.decision}) via ${
 console.log(result.answer);
 if (result.uncertainty) console.log(`  uncertainty: ${result.uncertainty} (no evidence either way from this RPC; check another one)`);
 if (result.field) console.log(`  field: ${result.field}`);
+if (result.settlementId) console.log(`  settlement id: ${result.settlementId} (mark the invoice paid once per settlement id)`);
 for (const c of result.checks) console.log(`  ${c.ok ? 'ok ' : 'BAD'} ${c.what}`);
 if (result.differences) for (const d of result.differences) console.log(`  differs: ${d.field}: expected ${d.expected}, ${d.chain !== undefined ? `chain ${d.chain}` : `receipt ${d.receipt}`}`);
 const requestFailed = result.state === 'request_invalid' || result.state === 'request_mismatch';

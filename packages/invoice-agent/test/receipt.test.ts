@@ -501,9 +501,14 @@ describe('accounts-payable example', () => {
     const ok = spawnSync(process.execPath, [join(PKG, 'scripts', 'check-receipt.mjs'), '--receipt', out, '--expect', expect, '--rpc', RPC], { encoding: 'utf8' });
     assert.equal(ok.status, 0, ok.stdout + ok.stderr);
     assert.match(ok.stdout, /^SETTLE \(decision: settle\)/);
+    // the key to mark once: printed on settle, the same id the AP example keys its books by (settlementId)
+    const sid = /^  settlement id: (eip155:\d+:0x[0-9a-f]{40}:0x[0-9a-f]{64}) /m.exec(ok.stdout);
+    assert.ok(sid, ok.stdout);
+    assert.equal(sid[1], settlementId(fetched));
     writeFileSync(expect, JSON.stringify({ ...books.invoices['AP-2026-0001'].expected, amountUnits: '2000000' }));
     const bad = spawnSync(process.execPath, [join(PKG, 'scripts', 'check-receipt.mjs'), '--receipt', out, '--expect', expect, '--rpc', RPC], { encoding: 'utf8' });
     assert.equal(bad.status, 2, bad.stdout + bad.stderr);
     assert.match(bad.stdout, /^DIVERGENT/);
+    assert.doesNotMatch(bad.stdout, /settlement id:/); // only a settle names a settlement
   });
 });
