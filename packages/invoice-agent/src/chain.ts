@@ -211,7 +211,7 @@ export const signingStats = { signatures: 0, ceilingRefusals: 0 };
  * `opts.signBefore` (unix seconds): the accepted signed request's `expiresAt`. Checked last, immediately before the
  * signature, with the same comparison as `checkRequest`: expired → RequestExpiredBeforeSigningError and no signature.
  */
-export async function signTransfer(cfg: ChainConfig, payerKey: Hex, to: string, amount: bigint, nonce: number, invoiceId?: string, opts: { signBefore?: number } = {}): Promise<SignedTransfer> {
+export async function signTransfer(cfg: ChainConfig, payerKey: Hex, to: string, amount: bigint, nonce: number, invoiceId?: string, opts: { signBefore?: number; now?: () => number } = {}): Promise<SignedTransfer> {
   await assertNodeChain(cfg);
   const account = privateKeyToAccount(payerKey);
   const plan = await planTransfer(cfg, account.address, to, amount, invoiceId);
@@ -249,7 +249,9 @@ export async function signTransfer(cfg: ChainConfig, payerKey: Hex, to: string, 
     signingStats.ceilingRefusals++;
     throw new GasCeilingError(maxCost, cfg.maxGasCostWei, r.gas!, r.maxFeePerGas!);
   }
-  if (opts.signBefore !== undefined && opts.signBefore * 1000 <= Date.now()) throw new RequestExpiredBeforeSigningError(opts.signBefore);
+  // The clock is read here, after every network read above: the last moment before the signature. `now` defaults to
+  // Date.now; tests inject one to cross the expiry at a chosen moment.
+  if (opts.signBefore !== undefined && opts.signBefore * 1000 <= (opts.now ?? Date.now)()) throw new RequestExpiredBeforeSigningError(opts.signBefore);
   const raw = await account.signTransaction(request as never);
   signingStats.signatures++;
   return { raw, hash: keccak256(raw), nonce, maxCostWei: maxCost, maxFeePerGas: r.maxFeePerGas!, maxPriorityFeePerGas: r.maxPriorityFeePerGas!, suggestedPriorityFeePerGas: plan.suggestedPriorityFeePerGas };

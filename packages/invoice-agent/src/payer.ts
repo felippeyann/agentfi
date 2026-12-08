@@ -89,6 +89,14 @@ export interface PayerOptions {
   failAt?: FailPoint;
   /** How long to wait for a receipt before answering PENDING (ms). */
   receiptTimeoutMs?: number;
+  /**
+   * The clock for the signed request's expiry (ms since epoch), read at receipt (`checkRequest`) and again immediately
+   * before a new signature (`signTransfer`). Default `Date.now`. Tests inject one to cross the expiry at a chosen moment
+   * instead of waiting for wall-clock seconds; the rule (expired at `expiresAt * 1000 <= now`) does not change.
+   * **Leave it unset in production:** a clock that runs behind would accept expired requests. No production entry point
+   * (server, ops, fixtures, demos) passes it.
+   */
+  now?: () => number;
 }
 
 /**
@@ -130,7 +138,7 @@ export class InvoicePayer {
     // reconciliation, nonce and gas/fee reads below can outlast a short-lived request.
     let signBefore: number | undefined;
     if (this.o.mandate.vendor.signer) {
-      const v = await checkRequest(this.o.mandate, inv, request);
+      const v = await checkRequest(this.o.mandate, inv, request, new Date((this.o.now ?? Date.now)()));
       const alreadySigned = existing !== undefined && existing.status !== 'refused' && existing.invoice_hash === hash;
       if (!v.ok && !(alreadySigned && v.rule === 'request:expired')) {
         ledger.event(inv.id, 'request-refused', { rule: v.rule, ...(v.field ? { field: v.field } : {}) });
@@ -204,7 +212,7 @@ export class InvoicePayer {
     const nonce = await this.nextNonce();
     let signed;
     try {
-      signed = await signTransfer(this.o.chain, this.o.payerKey, inv.payTo, amount, nonce, inv.id, signBefore !== undefined ? { signBefore } : {});
+      signed = await signTransfer(this.o.chain, this.o.payerKey, inv.payTo, amount, nonce, inv.id, signBefore !== undefined ? { signBefore, ...(this.o.now ? { now: this.o.now } : {}) } : {});
     } catch (e) {
       if (e instanceof RequestExpiredBeforeSigningError) {
         // Like every request refusal: nothing signed, nothing sent, no nonce used, and NO ledger row (the invoice
