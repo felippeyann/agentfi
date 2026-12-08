@@ -77,16 +77,22 @@ async function world(opts: { vault?: boolean; signer?: boolean } = {}) {
   };
   const signed: Mandate = { ...base, vendor: { ...base.vendor, signer: VENDOR_SIGNER } };
   const ledgerPath = join(mkdtempSync(join(tmpdir(), 'invoice-agent-signed-')), 'ledger.sqlite');
+  /**
+   * The payers' clock (ms since epoch), for the signed request's expiry. It stands still unless a test moves it
+   * (`advance`), so "the request has expired by the resend" never depends on wall-clock seconds or the machine's load.
+   */
+  let clockMs = Date.now();
+  const advance = (ms: number) => { clockMs += ms; };
   /** A payer process on the shared ledger file (a restart each time); `signer: false` = a mandate without vendor.signer. */
   const proc = (o: { failAt?: FailPoint; signer?: boolean } = {}) =>
-    new InvoicePayer({ ledger: new Ledger(ledgerPath), chain: cfg, mandate: (o.signer ?? opts.signer ?? true) ? signed : base, payerKey: AGENT_KEY, receiptTimeoutMs: 5_000, ...(o.failAt ? { failAt: o.failAt } : {}) });
+    new InvoicePayer({ ledger: new Ledger(ledgerPath), chain: cfg, mandate: (o.signer ?? opts.signer ?? true) ? signed : base, payerKey: AGENT_KEY, receiptTimeoutMs: 5_000, now: () => clockMs, ...(o.failAt ? { failAt: o.failAt } : {}) });
   const source = vault ?? AGENT;
   const sent = () => transfersFrom(cfg, source);
   /** The vendor's side: a request for this invoice, signed by `key` (default: the vendor's key), for this mandate's domain. */
   const sign = (inv: Invoice, o: { key?: Hex; expiresIn?: number; domain?: Partial<ReturnType<typeof requestDomain>>; payTo?: string; amount?: string } = {}) =>
     signRequest(o.key ?? VENDOR_SIGNER_KEY, { ...requestDomain(signed), ...o.domain },
-      requestMessage({ ...inv, payTo: o.payTo ?? inv.payTo, amount: o.amount ?? inv.amount }, token, Math.floor(Date.now() / 1000) + (o.expiresIn ?? 3600)));
-  return { cfg, token, vault, ledgerPath, proc, sent, sign, agentNonce: async () => (await nonces(cfg, AGENT)).latest };
+      requestMessage({ ...inv, payTo: o.payTo ?? inv.payTo, amount: o.amount ?? inv.amount }, token, Math.floor(clockMs / 1000) + (o.expiresIn ?? 3600)));
+  return { cfg, token, vault, ledgerPath, proc, sent, sign, advance, agentNonce: async () => (await nonces(cfg, AGENT)).latest };
 }
 
 const invoice = (id: string, amount: string, payTo: string = VENDOR): Invoice => ({ id, vendorId: 'acme', payTo, amount, currency: 'tUSD8' });
@@ -178,7 +184,7 @@ for (const path of ['direct', 'vault'] as const) {
       const inv = invoice('INV-E', '2');
       const req = await w.sign(inv, { expiresIn: 2 });
       assert.equal((await w.proc().submit(inv, req)).outcome, 'paid');
-      await new Promise((r) => setTimeout(r, 2_500));
+      w.advance(2_500); // the request has expired (it was signed for 1-2 s on the payers' clock)
       const again = await w.proc().submit(inv, req);
       assert.equal(again.outcome, 'replayed');
       assert.equal((await w.sent()).length, 1);
@@ -192,7 +198,7 @@ for (const path of ['direct', 'vault'] as const) {
       const reqOne = await w.sign(one, { expiresIn: 2 });
       assert.equal((await w.proc().submit(one, reqOne)).outcome, 'paid');
       assert.equal((await w.proc().submit(two, await w.sign(two))).outcome, 'paid');
-      await new Promise((r) => setTimeout(r, 2_500));
+      w.advance(2_500);
       const r = refusal(await w.proc().submit(two, reqOne));
       assert.equal(r.rule, 'request:mismatch', 'not request:expired: the expired request was signed for INV-X1');
       assert.match(r.reason, /invoiceId/);

@@ -1,6 +1,9 @@
 // The signed request's expiry is checked again IMMEDIATELY before a new signature (review P2 on #224): the reconciliation,
-// nonce and gas/fee reads between `checkRequest` and the signature can outlast a short-lived request. An RPC proxy holds
-// eth_estimateGas until the request has expired, so the expiry happens deterministically inside `signTransfer`.
+// nonce and gas/fee reads between `checkRequest` and the signature can outlast a short-lived request. The payer runs on
+// an injected clock (`now`); an RPC proxy moves that clock when eth_estimateGas arrives, so "the request expires while
+// the agent waits for the network" happens at an exact instant, independent of the machine's load or scheduling (the
+// earlier version waited out a 4-5 s wall-clock deadline and failed under CPU load when that window was used up before
+// `checkRequest`). Both sides of the boundary are tested: still valid 1 ms before the expiry, expired AT it.
 // Rebroadcasting bytes signed while the request was valid is never blocked by its expiry. Local Anvil only.
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -36,8 +39,12 @@ const VENDOR = getAddress('0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC');
 let anvil: ChildProcess;
 let proxy: Server;
 let proxyUrl = '';
-/** When set (ms since epoch), eth_estimateGas is held until that moment: the gas/fee preparation outlasts the request. */
-let holdEstimateUntil: number | undefined;
+/** The payer's clock (ms since epoch). Moves only when a test moves it. */
+let clockMs = Date.now();
+const clock = () => clockMs;
+const clockSec = () => Math.floor(clockMs / 1000);
+/** When set, runs as eth_estimateGas reaches the proxy: time that passes while the agent waits for the network. */
+let onEstimate: (() => void) | undefined;
 let broadcasts = 0;
 const rpc = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
@@ -53,10 +60,7 @@ before(async () => {
     for await (const c of req) body += c;
     const msg = JSON.parse(body) as { method?: string };
     if (msg.method === 'eth_sendRawTransaction') broadcasts++;
-    if (msg.method === 'eth_estimateGas' && holdEstimateUntil !== undefined) {
-      const wait = holdEstimateUntil - Date.now();
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    }
+    if (msg.method === 'eth_estimateGas') onEstimate?.();
     const upstream = await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
     res.writeHead(upstream.status, { 'content-type': 'application/json' }).end(await upstream.text());
   });
@@ -91,54 +95,57 @@ async function world(opts: { vault?: boolean } = {}) {
   };
   const ledgerPath = join(mkdtempSync(join(tmpdir(), 'invoice-agent-expiry-')), 'ledger.sqlite');
   const proc = (o: { failAt?: FailPoint } = {}) =>
-    new InvoicePayer({ ledger: new Ledger(ledgerPath), chain: cfg, mandate, payerKey: AGENT_KEY, receiptTimeoutMs: 5_000, ...(o.failAt ? { failAt: o.failAt } : {}) });
-  /** A request for this invoice expiring at `expiresAt` (unix seconds; default: in an hour). */
-  const sign = (inv: Invoice, expiresAt = Math.floor(Date.now() / 1000) + 3600) =>
+    new InvoicePayer({ ledger: new Ledger(ledgerPath), chain: cfg, mandate, payerKey: AGENT_KEY, receiptTimeoutMs: 5_000, now: clock, ...(o.failAt ? { failAt: o.failAt } : {}) });
+  /** A request for this invoice expiring at `expiresAt` (unix seconds on the payer's clock; default: in an hour). */
+  const sign = (inv: Invoice, expiresAt = clockSec() + 3600) =>
     signRequest(VENDOR_SIGNER_KEY, requestDomain(mandate), requestMessage(inv, token, expiresAt));
   return { cfg, ledgerPath, proc, sign, sent: () => transfersFrom(cfg, vault ?? AGENT), nonce: async () => (await nonces(cfg, AGENT)).pending };
 }
 
 const invoice = (id: string): Invoice => ({ id, vendorId: 'acme', payTo: VENDOR, amount: '2', currency: 'tUSD8' });
-/**
- * A deadline four to five seconds ahead (whole unix seconds, like the signed field): valid at `checkRequest` and at an
- * unhurried `after-sign` even on a slow CI runner; the RPC hold above then waits it out.
- */
-const shortDeadline = () => Math.floor(Date.now() / 1000) + 5;
+/** A deadline a minute ahead on the payer's clock: the tests, not wall-clock time, decide when it passes. */
+const deadlineAhead = () => clockSec() + 60;
 
 describe('signTransfer: the request deadline is checked immediately before the signature', () => {
-  it('a deadline in the past: RequestExpiredBeforeSigningError, no signature, nothing sent, nonce unchanged', async () => {
+  it('the boundary: 1 ms before the deadline signs; AT the deadline (and after) RequestExpiredBeforeSigningError, no signature, nothing sent, nonce unchanged', async () => {
     const w = await world();
     const sig = signingStats.signatures, bc = broadcasts, nonce = await w.nonce();
-    const past = Math.floor(Date.now() / 1000) - 1;
-    await assert.rejects(signTransfer(w.cfg, AGENT_KEY, VENDOR, 2_000_000n, nonce, 'ST-1', { signBefore: past }), (e: unknown) => {
-      assert.ok(e instanceof RequestExpiredBeforeSigningError);
-      assert.equal(e.expiresAt, past);
-      return true;
-    });
+    const deadline = deadlineAhead();
+    for (const at of [deadline * 1000, deadline * 1000 + 1, deadline * 1000 + 3_600_000]) {
+      await assert.rejects(signTransfer(w.cfg, AGENT_KEY, VENDOR, 2_000_000n, nonce, 'ST-1', { signBefore: deadline, now: () => at }), (e: unknown) => {
+        assert.ok(e instanceof RequestExpiredBeforeSigningError, String(e));
+        assert.equal(e.expiresAt, deadline);
+        return true;
+      });
+    }
     assert.equal(signingStats.signatures, sig, 'no signature');
     assert.equal(broadcasts, bc, 'nothing sent');
     assert.equal(await w.nonce(), nonce);
-    // Without a deadline (no vendor.signer) or with a future one, the same call signs.
+    // 1 ms before the deadline, without a deadline (no vendor.signer), and with the default clock and a future deadline: it signs.
+    await signTransfer(w.cfg, AGENT_KEY, VENDOR, 2_000_000n, nonce, 'ST-1', { signBefore: deadline, now: () => deadline * 1000 - 1 });
     await signTransfer(w.cfg, AGENT_KEY, VENDOR, 2_000_000n, nonce, 'ST-1');
     await signTransfer(w.cfg, AGENT_KEY, VENDOR, 2_000_000n, nonce, 'ST-1', { signBefore: Math.floor(Date.now() / 1000) + 60 });
-    assert.equal(signingStats.signatures, sig + 2);
+    assert.equal(signingStats.signatures, sig + 3);
+    // The default clock is the wall clock: a deadline already past is refused without an injected `now`.
+    await assert.rejects(signTransfer(w.cfg, AGENT_KEY, VENDOR, 2_000_000n, nonce, 'ST-1', { signBefore: Math.floor(Date.now() / 1000) - 1 }), RequestExpiredBeforeSigningError);
   });
 });
 
 for (const path of ['direct', 'vault'] as const) {
   describe(`a request that expires while the payment is prepared, ${path} path`, () => {
-    it('valid at receipt, expired before signing: refused request:expired, nothing signed or sent, no nonce, no ledger row; a fresh request then pays exactly once', async () => {
+    it('valid at receipt, expired AT the deadline while the agent waits for the network: refused request:expired, nothing signed or sent, no nonce, no ledger row; a fresh request then pays exactly once', async () => {
       const w = await world({ vault: path === 'vault' });
       const inv = invoice(`INV-LATE-${path}`);
-      const deadline = shortDeadline();
+      const deadline = deadlineAhead();
+      clockMs = deadline * 1000 - 1_000; // valid at receipt
       const stale = await w.sign(inv, deadline);
       const sig = signingStats.signatures, bc = broadcasts, nonce = await w.nonce();
-      holdEstimateUntil = deadline * 1000 + 50;
+      onEstimate = () => { clockMs = Math.max(clockMs, deadline * 1000); }; // the network wait reaches the deadline itself
       let r: Outcome;
       try {
         r = await w.proc().submit(inv, stale);
       } finally {
-        holdEstimateUntil = undefined;
+        onEstimate = undefined;
       }
       assert.equal(r.outcome, 'refused', JSON.stringify(r));
       const ref = r as Extract<Outcome, { outcome: 'refused' }>;
@@ -157,6 +164,7 @@ for (const path of ['direct', 'vault'] as const) {
       const again = await w.proc().submit(inv, stale);
       assert.equal(again.outcome, 'refused');
       assert.equal((again as Extract<Outcome, { outcome: 'refused' }>).rule, 'request:expired');
+      assert.doesNotMatch((again as Extract<Outcome, { outcome: 'refused' }>).reason, /while the agent was preparing/, 'refused at receipt this time');
 
       // A fresh request: paid once; the receipt carries the FRESH request, not the expired one.
       const fresh = await w.sign(inv);
@@ -170,16 +178,36 @@ for (const path of ['direct', 'vault'] as const) {
       assert.equal((await w.sent()).length, 1, 'exactly one transfer');
     });
 
+    it('the other side of the boundary: the network wait ends 1 ms before the deadline, so the request is still valid at the signature and is paid once', async () => {
+      const w = await world({ vault: path === 'vault' });
+      const inv = invoice(`INV-EDGE-${path}`);
+      const deadline = deadlineAhead();
+      clockMs = deadline * 1000 - 1_000;
+      const req = await w.sign(inv, deadline);
+      const sig = signingStats.signatures;
+      onEstimate = () => { clockMs = Math.max(clockMs, deadline * 1000 - 1); };
+      let r: Outcome;
+      try {
+        r = await w.proc().submit(inv, req);
+      } finally {
+        onEstimate = undefined;
+      }
+      assert.equal(r.outcome, 'paid', JSON.stringify(r));
+      assert.equal(clockMs, deadline * 1000 - 1, 'the clock did reach the last valid millisecond before the signature');
+      assert.equal(signingStats.signatures, sig + 1);
+      assert.equal((await w.sent()).length, 1);
+    });
+
     it('signed before the request expired, crashed before broadcast: the resend after expiry rebroadcasts the SAME bytes (expiry never blocks them)', async () => {
       const w = await world({ vault: path === 'vault' });
       const inv = invoice(`INV-RB-${path}`);
-      const deadline = shortDeadline();
+      const deadline = deadlineAhead();
+      clockMs = deadline * 1000 - 1_000;
       const req = await w.sign(inv, deadline);
       await assert.rejects(w.proc({ failAt: 'after-sign' }).submit(inv, req), FailPointError);
       const signedHash = new Ledger(w.ledgerPath).get(inv.id)!.tx_hash;
       const sig = signingStats.signatures;
-      const left = deadline * 1000 + 50 - Date.now();
-      if (left > 0) await new Promise((r) => setTimeout(r, left));
+      clockMs = deadline * 1000 + 1; // the request has expired
       const r = await w.proc().submit(inv, req);
       assert.equal(r.outcome, 'recovered', JSON.stringify(r));
       assert.equal((r as Extract<Outcome, { outcome: 'recovered' }>).receipt.txHash, signedHash, 'the same signed transaction');
