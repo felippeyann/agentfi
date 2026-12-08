@@ -93,6 +93,8 @@ export interface PayerOptions {
    * The clock for the signed request's expiry (ms since epoch), read at receipt (`checkRequest`) and again immediately
    * before a new signature (`signTransfer`). Default `Date.now`. Tests inject one to cross the expiry at a chosen moment
    * instead of waiting for wall-clock seconds; the rule (expired at `expiresAt * 1000 <= now`) does not change.
+   * **Leave it unset in production:** a clock that runs behind would accept expired requests. No production entry point
+   * (server, ops, fixtures, demos) passes it.
    */
   now?: () => number;
 }
