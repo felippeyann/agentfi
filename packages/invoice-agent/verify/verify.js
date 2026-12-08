@@ -99,6 +99,17 @@ export function units6(v) {
   return frac ? `${whole}.${frac}` : `${whole}`;
 }
 
+/**
+ * The mandate card's "expires" value. A past expiry is said in words: an expired mandate stops new payments, while a
+ * payment it already made stays settled and verifiable (a bare past date read as a doubt about the payment).
+ * `nowMs` is the reader's clock: this is a label, never an input to the verdict.
+ */
+export function mandateExpiryLabel(expiresAt, nowMs = Date.now()) {
+  if (!expiresAt) return 'not set';
+  const iso = new Date(expiresAt * 1000).toISOString();
+  return expiresAt * 1000 <= nowMs ? `${iso} (expired: no new payments; past payments stay verifiable)` : iso;
+}
+
 /** A JSON-RPC client over fetch. Every failure (transport, HTTP, RPC error) is thrown: never read as an answer. */
 export function rpcClient(url, fetchImpl = globalThis.fetch) {
   let id = 0;
