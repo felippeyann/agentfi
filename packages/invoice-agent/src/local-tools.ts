@@ -6,10 +6,10 @@
  * then fails with ENOENT, which names it). PATH comes before ~/.foundry/bin so that the binary the shell would run is
  * the one used (a machine where ~/.foundry/bin is blocked or stale can put another version first).
  */
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 
 export type FoundryTool = 'anvil' | 'forge' | 'cast';
 
@@ -27,6 +27,49 @@ export function foundryBin(name: FoundryTool, env: NodeJS.ProcessEnv = process.e
   }
   const home = join(homedir(), '.foundry', 'bin', exe);
   return existsSync(home) ? home : exe;
+}
+
+/*
+ * anvilCacheArgs(): where an anvil started here keeps the states it persists to disk.
+ *
+ * Anvil writes historical states under ~/.foundry/anvil/tmp/anvil-state-* and removes that folder only on a clean
+ * shutdown; `child.kill()` on Windows is a forced termination, so every run used to leave its folder behind (409
+ * folders, ~34 GiB on the dev machine by 10/12/2026). With `AGENTFI_ANVIL_CACHE=<dir>` each anvil gets its own
+ * `--cache-path` subfolder of <dir>, removed when this Node process exits; the folder is the caller's (a task's), so
+ * nothing lands in the shared one. Unset: no extra argument, anvil's default as before.
+ */
+const ownCaches = new Set<string>();
+let exitHook = false;
+let seq = 0;
+
+export function anvilCacheArgs(env: NodeJS.ProcessEnv = process.env): string[] {
+  const root = env['AGENTFI_ANVIL_CACHE']?.trim();
+  if (!root) return [];
+  const dir = join(resolve(root), `anvil-${process.pid}-${Date.now().toString(36)}-${seq++}`);
+  mkdirSync(dir, { recursive: true });
+  ownCaches.add(dir);
+  if (!exitHook) {
+    exitHook = true;
+    process.once('exit', removeAnvilCaches);
+  }
+  return ['--cache-path', dir];
+}
+
+/**
+ * Removes the cache folders anvilCacheArgs() created in this process (best effort: a folder anvil still holds is left
+ * for the task's closure). Runs on process exit; exported for tests. Returns the folders that could not be removed.
+ */
+export function removeAnvilCaches(): string[] {
+  const left: string[] = [];
+  for (const dir of ownCaches) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      ownCaches.delete(dir);
+    } catch {
+      left.push(dir);
+    }
+  }
+  return left;
 }
 
 /** Whether something already accepts TCP connections on host:port (a node, another demo, any server). */

@@ -18,7 +18,7 @@ import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from './generated/local
 import { Ledger } from './ledger.js';
 import { InvoicePayer } from './payer.js';
 import { vendorKey } from './vault.js';
-import { foundryBin } from './local-tools.js';
+import { foundryBin, anvilCacheArgs } from './local-tools.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PAGE_DIR = join(PKG, 'verify');
@@ -35,7 +35,7 @@ async function main() {
   if (busy) throw new Error(`port ${ANVIL_PORT} already answers; set FIXTURE_ANVIL_PORT`);
   rmSync(DIR, { recursive: true, force: true });
   mkdirSync(DIR, { recursive: true });
-  const anvil = spawn(foundryBin('anvil'), ['--port', String(ANVIL_PORT), '--chain-id', '31337', '--silent'], { stdio: 'ignore' });
+  const anvil = spawn(foundryBin('anvil'), ['--port', String(ANVIL_PORT), '--chain-id', '31337', '--silent', ...anvilCacheArgs()], { stdio: 'ignore' });
   process.on('exit', () => anvil.kill());
   process.on('SIGINT', () => process.exit(0));
   const chain = makeChain({ rpcUrl: RPC, chainId: 31337, token: '0x0000000000000000000000000000000000000000' });

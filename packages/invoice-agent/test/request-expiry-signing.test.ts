@@ -24,7 +24,7 @@ import { FailPointError, InvoicePayer, type FailPoint, type Outcome } from '../s
 import { requestDomain, requestMessage, signRequest } from '../src/request.js';
 import { vendorKey } from '../src/vault.js';
 import { freePort } from './fixtures/free-port.js';
-import { foundryBin } from '../src/local-tools.js';
+import { foundryBin, anvilCacheArgs } from '../src/local-tools.js';
 
 const PORT = await freePort();
 const ANVIL = `http://127.0.0.1:${PORT}`;
@@ -50,7 +50,7 @@ const rpc = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
 
 before(async () => {
-  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
+  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent', ...anvilCacheArgs()], { stdio: 'ignore' });
   for (let i = 0; i < 100; i++) {
     if (await rpc('eth_chainId').then(() => true, () => false)) break;
     await new Promise((r) => setTimeout(r, 100));
