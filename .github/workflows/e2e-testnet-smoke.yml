@@ -7,42 +7,72 @@ on:
 
 # The `secrets` context is not available in a job-level `if`, which made this
 # file invalid (GitHub reported a 0-second failure on every push). The secrets
-# are read into the job env instead and a first step decides whether the
-# smoke can run; without them the job succeeds with a notice.
+# are read into the env of a small preflight job, which decides whether the
+# smoke can run.
+#
+# A run without the secrets must never look like a smoke that passed:
+#   - the "Base Sepolia Smoke" job is then SKIPPED (grey), not green, and the
+#     preflight writes "smoke NOT run" to the run summary;
+#   - a manual run (workflow_dispatch) without the secrets FAILS: someone asked
+#     for the smoke and it cannot run;
+#   - the repository variable E2E_TESTNET_REQUIRED=true makes the scheduled run
+#     fail too, for the day the smoke becomes a gate.
 jobs:
+  preflight:
+    name: Testnet secrets preflight
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    env:
+      E2E_TESTNET_RPC_URL: ${{ secrets.E2E_TESTNET_RPC_URL }}
+      E2E_TESTNET_POLICY_MODULE_ADDRESS: ${{ secrets.E2E_TESTNET_POLICY_MODULE_ADDRESS }}
+      E2E_TESTNET_EXECUTOR_ADDRESS: ${{ secrets.E2E_TESTNET_EXECUTOR_ADDRESS }}
+      REQUIRED: ${{ github.event_name == 'workflow_dispatch' || vars.E2E_TESTNET_REQUIRED == 'true' }}
+    steps:
+      - name: Check testnet secrets
+        id: check
+        run: |
+          missing=""
+          [ -n "$E2E_TESTNET_RPC_URL" ] || missing="$missing E2E_TESTNET_RPC_URL"
+          [ -n "$E2E_TESTNET_POLICY_MODULE_ADDRESS" ] || missing="$missing E2E_TESTNET_POLICY_MODULE_ADDRESS"
+          [ -n "$E2E_TESTNET_EXECUTOR_ADDRESS" ] || missing="$missing E2E_TESTNET_EXECUTOR_ADDRESS"
+          if [ -z "$missing" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Base Sepolia smoke: secrets present, the smoke job runs." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Base Sepolia smoke NOT run"
+            echo ""
+            echo "Missing secrets:$missing. The smoke job is skipped: no test ran against the testnet."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$REQUIRED" = "true" ]; then
+            echo "::error::Base Sepolia smoke cannot run: missing secrets:$missing (required for a manual run, or with E2E_TESTNET_REQUIRED=true)."
+            exit 1
+          fi
+          echo "::warning::Base Sepolia smoke NOT run: missing secrets:$missing. The smoke job is skipped (not passed)."
+
   testnet-smoke:
     name: Base Sepolia Smoke
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
     runs-on: ubuntu-latest
     env:
       E2E_TESTNET_RPC_URL: ${{ secrets.E2E_TESTNET_RPC_URL }}
       E2E_TESTNET_POLICY_MODULE_ADDRESS: ${{ secrets.E2E_TESTNET_POLICY_MODULE_ADDRESS }}
       E2E_TESTNET_EXECUTOR_ADDRESS: ${{ secrets.E2E_TESTNET_EXECUTOR_ADDRESS }}
     steps:
-      - name: Check testnet secrets
-        id: check
-        run: |
-          if [ -n "$E2E_TESTNET_RPC_URL" ] && [ -n "$E2E_TESTNET_POLICY_MODULE_ADDRESS" ] && [ -n "$E2E_TESTNET_EXECUTOR_ADDRESS" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::E2E_TESTNET_* secrets are not configured; skipping the Base Sepolia smoke."
-          fi
-
       - uses: actions/checkout@v7
-        if: steps.check.outputs.ready == 'true'
 
       - uses: actions/setup-node@v7
-        if: steps.check.outputs.ready == 'true'
         with:
           node-version: '22'
           cache: 'npm'
 
       - run: npm ci
-        if: steps.check.outputs.ready == 'true'
 
       - run: npx prisma generate --schema=packages/backend/src/db/schema.prisma
-        if: steps.check.outputs.ready == 'true'
 
       - working-directory: packages/backend
-        if: steps.check.outputs.ready == 'true'
         run: npm run test:e2e:testnet
