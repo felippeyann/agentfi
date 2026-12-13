@@ -104,7 +104,13 @@ async function paidInvoice(invoiceId: string) {
   await new InvoicePayer({ ledger: new Ledger(ledgerPath), chain: cfg, mandate, payerKey: AGENT_KEY, receiptTimeoutMs: 3_000 }).submit({ id: invoiceId, vendorId: 'acme', payTo: PAYEE, amount: '2', currency: 'tUSD8' });
   const sent = async (o: Record<string, string>) => {
     const h = (await real('eth_sendTransaction', [{ from: OPERATOR, ...o }])) as string;
-    return (await real('eth_getTransactionReceipt', [h])) as { transactionHash: string; blockNumber: string; blockHash: string; status: string };
+    // Anvil mines on its own, but under load the receipt can lag the hash by a moment: wait for it (null otherwise).
+    for (let i = 0; i < 100; i++) {
+      const r = (await real('eth_getTransactionReceipt', [h])) as { transactionHash: string; blockNumber: string; blockHash: string; status: string } | null;
+      if (r) return r;
+      await new Promise((ok) => setTimeout(ok, 50));
+    }
+    throw new Error(`no receipt for ${h}`);
   };
   // A reverted transaction (a token transfer of more than the operator has) and a plain successful one.
   const reverted = await sent({ to: token, data: '0xa9059cbb' + '0'.repeat(24) + PAYEE.slice(2).toLowerCase() + 'f'.repeat(64), gas: '0x30000' });
