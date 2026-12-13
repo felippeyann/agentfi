@@ -74,6 +74,17 @@ describe('keccak256 and the logs bloom, without dependencies', () => {
     assert.equal(bloomMayContain(empty, TOPICS.invoiceSettled), false);
     assert.equal(bloomMayContain(full, TOPICS.invoiceSettled), true);
   });
+  it('all three bits are needed: a bloom with only the first two of an item\'s bits does not contain it', () => {
+    const h = hexToBytes(keccak256(TOPICS.invoiceSettled as Hex));
+    const bits = [0, 2, 4].map((i) => ((h[i]! << 8) | h[i + 1]!) & 2047);
+    const withBits = (bs: number[]) => {
+      const b = new Uint8Array(256);
+      for (const bit of bs) b[255 - (bit >> 3)] = b[255 - (bit >> 3)]! | (1 << (bit & 7));
+      return bytesToHex(b);
+    };
+    assert.equal(bloomMayContain(withBits(bits), TOPICS.invoiceSettled), true);
+    if (new Set(bits).size === 3) assert.equal(bloomMayContain(withBits(bits.slice(0, 2)), TOPICS.invoiceSettled), false);
+  });
 });
 
 async function paidInvoice(invoiceId: string) {
@@ -330,6 +341,10 @@ describe('a block that differs from the receipt\'s rejects only where the node h
   it('the node puts it in another FINALIZED block: still mismatch (a node on a fork below its own finality is not caught)', async () => {
     const c = await check('genuine, vault behind, tx moved to another finalized block', vaultBehind(W.beforePayment, { eth_getTransactionReceipt: movedTo(W.receipt.payment.blockNumber + 1) }), W.receipt, W.expected());
     assert.equal(c.state, 'mismatch', c.answer);
+    // The boundary: the node's finalized block itself is final.
+    const fin = await blockNum('finalized');
+    const edge = await check('genuine, vault behind, tx moved to exactly the finalized block', vaultBehind(W.beforePayment, { eth_getTransactionReceipt: movedTo(fin) }), W.receipt, W.expected());
+    assert.equal(edge.state, 'mismatch', edge.answer);
   });
 
   it('the node cannot give its finalized block: inconclusive, never a mismatch', async () => {
