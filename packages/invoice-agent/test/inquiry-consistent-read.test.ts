@@ -172,3 +172,38 @@ describe('ops verify / ops ask with a vault read from a node that is behind', ()
     route = {};
   });
 });
+
+// Review F1R P-B (mutant M27): the "reads disagree" guard compares the key of the event in the receipt with the key the
+// vault was asked about. Without that comparison a PROVEN vendor divergence became an endless retry. Scenario: the
+// invoice was paid under vendor id 'acme'; the operator's config now names 'acme-2' (a vendor change, which
+// settlementOf's own comment anticipates). settlementOf(id, 'acme-2') says NOT settled, while the ledger transaction's
+// receipt carries InvoiceSettled for (id, 'acme'). Not two nodes that disagree: a mismatch (as in afea46a).
+describe('the "reads disagree" guard is for the same invoice key only', () => {
+  it('a settlement under another vendor key is a mismatch, not cannot_verify_now', async () => {
+    const chainDef = makeChain({ rpcUrl: ANVIL, chainId: 31337, token: '0x0000000000000000000000000000000000000000' });
+    const p = createPublicClient({ chain: chainDef, transport: http(ANVIL) });
+    const op = createWalletClient({ account: privateKeyToAccount(OPERATOR_KEY), chain: chainDef, transport: http(ANVIL) });
+    const wait = async (hash: Hex) => p.waitForTransactionReceipt({ hash });
+    const token = getAddress((await wait(await op.deployContract({ abi: LOCAL_TEST_USD8_ABI, bytecode: LOCAL_TEST_USD8_BYTECODE }))).contractAddress!);
+    const vault = getAddress((await wait(await op.deployContract({ abi: INVOICE_MANDATE_ABI, bytecode: INVOICE_MANDATE_BYTECODE, args: [token] }))).contractAddress!);
+    await wait(await op.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'mint', args: [vault, 100_000_000n] }));
+    const now = BigInt((await p.getBlock()).timestamp);
+    await wait(await op.writeContract({ address: vault, abi: INVOICE_MANDATE_ABI, functionName: 'setMandate', args: [AGENT, vendorKey('acme'), PAYEE, 10_000_000, 50_000_000, Number(now + 86_400n)] }));
+    const direct: ChainConfig = { rpcUrl: ANVIL, chainId: 31337, token, vault, vaultVendorId: 'acme' };
+    const mandate: Mandate = { chainId: 31337, token, payer: AGENT, vendor: { id: 'acme', name: 'Acme', address: PAYEE }, vault, maxPerInvoice: '10', maxPerDay: '50', expiresAt: null, approvedBy: 'test', approvedAt: new Date().toISOString() };
+    const ledgerPath = join(mkdtempSync(join(tmpdir(), 'invoice-agent-f1-inq-')), 'ledger.sqlite');
+    const ledger = new Ledger(ledgerPath);
+    const paid = await new InvoicePayer({ ledger, chain: direct, mandate, payerKey: AGENT_KEY, receiptTimeoutMs: 5_000 }).submit({ id: 'INV-K1', vendorId: 'acme', payTo: PAYEE, amount: '2', currency: 'tUSD8' });
+    assert.equal(paid.outcome, 'paid');
+    ledger.close();
+    await raw('anvil_mine', ['0x50']);
+    route = {};
+    const same = await inquireInvoice(direct, mandate, ledgerPath, 'INV-K1');
+    results['vendor acme'] = `ask ${same.state}`;
+    assert.equal(same.state, 'paid_verified', same.answer);
+    const renamed = await inquireInvoice({ ...direct, vaultVendorId: 'acme-2' }, mandate, ledgerPath, 'INV-K1');
+    results['vendor renamed acme-2'] = `ask ${renamed.state}${renamed.error ? ` (${renamed.error.slice(0, 90)})` : ''}`;
+    assert.equal(renamed.state, 'mismatch', renamed.answer);
+    assert.match(renamed.answer, /acme-2/);
+  });
+});
