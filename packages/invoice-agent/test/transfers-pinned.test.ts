@@ -1,0 +1,166 @@
+/**
+ * F1 (AV-02, review F2R §7): the operator's independent count of transfers (transfersFrom, behind `ops verify`, the
+ * MCP tool and `ops ask`) must not be silently short when a load-balanced RPC answers the log pages from a node that is
+ * behind. In the mode without a vault nothing on chain refuses a second payment, so a hidden duplicate let a paid
+ * invoice read "paid and verified, the only transfer to this payee".
+ *
+ * Simulated here with Anvil behind a local proxy whose eth_getLogs comes from a node whose head is L: a range above L is
+ * cut at L (no error), and a block asked by its hash that is above L is refused ("unknown block", as EIP-234 asks).
+ *   - honest RPC: the count is complete;
+ *   - every eth_getLogs from the node that is behind: INCOMPLETE (the head block asked by hash is refused);
+ *   - only the ranges from the node that is behind, the head block from the up-to-date one, the duplicate IN the head
+ *     block: INCOMPLETE (the two answers for the head block disagree);
+ *   - same routing, the duplicate BELOW the head block: still missed. Documented limit, recorded, not asserted as safe.
+ */
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { createPublicClient, createWalletClient, getAddress, http, type Hex } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
+import { IncompleteLogScanError, makeChain, transfersFrom, type ChainConfig } from '../src/chain.js';
+import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from '../src/generated/local-test-usd8.js';
+import { inquireInvoice } from '../src/inquiry.js';
+import { Ledger } from '../src/ledger.js';
+import type { Mandate } from '../src/mandate.js';
+import { InvoicePayer } from '../src/payer.js';
+import { freePort } from './fixtures/free-port.js';
+import { foundryBin } from '../src/local-tools.js';
+
+const PORT = await freePort();
+const ANVIL = `http://127.0.0.1:${PORT}`;
+const CHAIN_ID = 31337;
+const PAYER_KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80' as Hex;
+const PAYER = getAddress(privateKeyToAccount(PAYER_KEY).address);
+const VENDOR = getAddress('0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC');
+const results: Record<string, string> = {};
+
+type Msg = { jsonrpc: '2.0'; id: number; method: string; params?: Array<Record<string, string>> };
+let anvil: ChildProcess;
+let proxy: Server;
+let proxyUrl = '';
+/** 'honest' | 'logs': every eth_getLogs from the node at `lagHead` | 'ranges': only range queries from it. */
+let mode: 'honest' | 'logs' | 'ranges' = 'honest';
+let lagHead = 0n;
+const raw = async (method: string, params: unknown[] = []) => {
+  const j = (await (await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result?: unknown; error?: { message: string } };
+  if (j.error) throw new Error(j.error.message);
+  return j.result;
+};
+
+/** eth_getLogs as a node whose head is lagHead answers it. */
+async function laggingLogs(f: Record<string, string>): Promise<unknown> {
+  if (f.blockHash) {
+    const b = (await raw('eth_getBlockByHash', [f.blockHash, false])) as { number: string } | null;
+    if (!b || BigInt(b.number) > lagHead) throw new Error('unknown block');
+    return raw('eth_getLogs', [f]);
+  }
+  if (BigInt(f.fromBlock!) > lagHead) return [];
+  return raw('eth_getLogs', [{ ...f, toBlock: BigInt(f.toBlock!) > lagHead ? '0x' + lagHead.toString(16) : f.toBlock }]);
+}
+
+async function answer(m: Msg): Promise<object> {
+  try {
+    const lag = m.method === 'eth_getLogs' && (mode === 'logs' || (mode === 'ranges' && !m.params![0]!.blockHash));
+    return { jsonrpc: '2.0', id: m.id, result: lag ? await laggingLogs(m.params![0]!) : await raw(m.method, m.params ?? []) };
+  } catch (e) {
+    return { jsonrpc: '2.0', id: m.id, error: { code: -32000, message: (e as Error).message } };
+  }
+}
+
+before(async () => {
+  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent'], { stdio: 'ignore' });
+  for (let i = 0; i < 100; i++) {
+    if (await raw('eth_chainId').then(() => true, () => false)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  proxy = createServer(async (req, res) => {
+    let body = '';
+    for await (const c of req) body += c;
+    const q = JSON.parse(body) as Msg | Msg[];
+    const out = Array.isArray(q) ? await Promise.all(q.map(answer)) : await answer(q);
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(out));
+  });
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+  proxyUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+});
+after(() => {
+  anvil?.kill();
+  proxy?.close();
+  if (process.env.F1_OUT) writeFileSync(process.env.F1_OUT, JSON.stringify(results, null, 2));
+});
+
+describe('transfersFrom: the count ends at one head block, pinned by hash', () => {
+  it('a duplicate payment hidden by a node that is behind makes the count INCOMPLETE, never "verified"', async () => {
+    const chainDef = makeChain({ rpcUrl: ANVIL, chainId: CHAIN_ID, token: '0x0000000000000000000000000000000000000000' });
+    const pub = createPublicClient({ chain: chainDef, transport: http(ANVIL) });
+    const wallet = createWalletClient({ account: privateKeyToAccount(PAYER_KEY), chain: chainDef, transport: http(ANVIL) });
+    const wait = async (hash: Hex) => pub.waitForTransactionReceipt({ hash });
+    const token = getAddress((await wait(await wallet.deployContract({ abi: LOCAL_TEST_USD8_ABI, bytecode: LOCAL_TEST_USD8_BYTECODE }))).contractAddress!);
+    await wait(await wallet.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'mint', args: [PAYER, 10_000_000n] }));
+    const start = await pub.getBlockNumber();
+    const direct: ChainConfig = { rpcUrl: ANVIL, chainId: CHAIN_ID, token, logsFromBlock: start };
+    const viaProxy: ChainConfig = { ...direct, rpcUrl: proxyUrl };
+    const mandate: Mandate = { chainId: CHAIN_ID, token, payer: PAYER, vendor: { id: 'acme', name: 'Acme', address: VENDOR }, maxPerInvoice: '5', maxPerDay: '5', expiresAt: null, approvedBy: 'test', approvedAt: new Date().toISOString() };
+    const ledgerPath = join(mkdtempSync(join(tmpdir(), 'invoice-agent-f1-pin-')), 'ledger.sqlite');
+    const ledger = new Ledger(ledgerPath);
+    const paid = await new InvoicePayer({ ledger, chain: direct, mandate, payerKey: PAYER_KEY, receiptTimeoutMs: 5_000 }).submit({ id: 'INV-T1', vendorId: 'acme', payTo: VENDOR, amount: '1', currency: 'tUSD8' });
+    assert.equal(paid.outcome, 'paid');
+    ledger.close();
+    await raw('anvil_mine', ['0x5']);
+    const ask = async (name: string) => {
+      const a = await inquireInvoice(viaProxy, mandate, ledgerPath, 'INV-T1');
+      let count: string;
+      try {
+        count = String((await transfersFrom(viaProxy, PAYER, VENDOR)).length);
+      } catch (e) {
+        count = e instanceof IncompleteLogScanError ? 'INCOMPLETE' : `error ${(e as Error).message}`;
+      }
+      results[name] = `inquiry ${a.state}; transfersFrom ${count}`;
+      return { a, count };
+    };
+
+    // Honest, before any duplicate: one transfer, verified.
+    mode = 'honest';
+    const clean = await ask('honest, no duplicate');
+    assert.equal(clean.a.state, 'paid_verified', clean.a.answer);
+    assert.equal(clean.count, '1');
+    // Ranges from a node that has not even seen the invoice's own payment: the count lacks the receipt's transfer.
+    lagHead = start;
+    mode = 'ranges';
+    const blind = await ask('ranges only from a node behind the payment itself, no duplicate');
+    assert.equal(blind.a.state, 'cannot_verify_now', blind.a.answer);
+    assert.match(blind.a.error ?? '', /own transfer/);
+
+    // A duplicate payment to the same vendor (another ledger, a person): IN the head block.
+    lagHead = BigInt((await raw('eth_blockNumber')) as string); // not pub.getBlockNumber(): viem caches it
+    await wait(await wallet.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'transfer', args: [VENDOR, 1_000_000n] }));
+    mode = 'honest';
+    const seen = await ask('honest, duplicate in the head block');
+    assert.equal(seen.a.state, 'mismatch', seen.a.answer);
+    assert.equal(seen.count, '2');
+    for (const m of ['logs', 'ranges'] as const) {
+      mode = m;
+      const hidden = await ask(`${m === 'logs' ? 'every eth_getLogs' : 'ranges only'} from a node behind, duplicate in the head block`);
+      assert.equal(hidden.count, 'INCOMPLETE', `${m}: ${hidden.count}`);
+      assert.equal(hidden.a.state, 'cannot_verify_now', `${m}: ${hidden.a.answer}`);
+      assert.match(hidden.a.error ?? '', /INCOMPLETE/);
+    }
+
+    // The duplicate is now BELOW the head block.
+    await raw('anvil_mine', ['0x5']);
+    mode = 'logs';
+    const below = await ask('every eth_getLogs from a node behind, duplicate below the head block');
+    assert.equal(below.count, 'INCOMPLETE');
+    assert.equal(below.a.state, 'cannot_verify_now', below.a.answer);
+    mode = 'ranges';
+    await ask('ranges only from a node behind, duplicate below the head block (documented limit)'); // recorded, not asserted
+    mode = 'honest';
+    const after = await ask('honest, duplicate below the head block');
+    assert.equal(after.a.state, 'mismatch', after.a.answer);
+    assert.equal(after.count, '2');
+  });
+});

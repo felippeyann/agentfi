@@ -374,18 +374,41 @@ export async function scanPages<T>(what: string, from: bigint, to: bigint, read:
  * Every token Transfer from `from` (optionally to `to`) since `cfg.logsFromBlock` (block 0 by
  * default; on a public chain, a block before the payer's first payment) up to the head: the operator's
  * independent count. Read in pages of LOG_PAGE_BLOCKS; if any page fails the whole count fails.
+ *
+ * The window ends at ONE head block, pinned by number and hash. A load-balanced RPC may answer a page from a node
+ * that is behind, which returns nothing for the blocks it has not seen: a duplicate payment would be hidden. So the
+ * count closes with the head block's logs asked BY ITS HASH (EIP-234): a node that does not have that block must
+ * refuse, and the answer must be the logs the pages returned for that block. Otherwise IncompleteLogScanError (nothing
+ * is verified). Limit: if the pages come from a node that is behind and this last read from one that is not, a
+ * transfer between the two heights (and not in the head block) is still missed; only a per-client consistent RPC (or
+ * a second one) closes that.
  */
 export async function transfersFrom(cfg: ChainConfig, from: string, to?: string): Promise<TransferLog[]> {
   const client = publicClientFor(cfg);
-  const head = await client.getBlockNumber({ cacheTime: 0 });
-  const logs = await scanPages(`the Transfer logs from ${from}${to ? ` to ${to}` : ''}`, cfg.logsFromBlock ?? 0n, head, (start, end) => client.getContractEvents({
-    address: getAddress(cfg.token),
-    abi: ERC20_ABI,
-    eventName: 'Transfer',
-    args: { from: getAddress(from), ...(to ? { to: getAddress(to) } : {}) },
-    fromBlock: start,
-    toBlock: end,
-  }));
+  const what = `the Transfer logs from ${from}${to ? ` to ${to}` : ''}`;
+  const head = await client.getBlock({ blockTag: 'latest' });
+  if (head.number === null || head.hash === null) throw new IncompleteLogScanError(what, cfg.logsFromBlock ?? 0n, 0n, [0n, 0n], 0, 1, new Error('the node returned no head block'));
+  const start = cfg.logsFromBlock ?? 0n, end = head.number;
+  const filter = { address: getAddress(cfg.token), abi: ERC20_ABI, eventName: 'Transfer', args: { from: getAddress(from), ...(to ? { to: getAddress(to) } : {}) } } as const;
+  const logs = await scanPages(what, start, end, (s, e) => client.getContractEvents({ ...filter, fromBlock: s, toBlock: e }));
+  if (end >= start) {
+    const pages = blockPages(start, end).length;
+    const id = (l: { transactionHash: Hex | null; logIndex: number | null }) => `${l.transactionHash}:${l.logIndex}`;
+    let atHead: typeof logs;
+    try {
+      atHead = await client.getContractEvents({ ...filter, blockHash: head.hash });
+    } catch (e) {
+      throw new IncompleteLogScanError(what, start, end, [end, end], pages, pages + 1, new Error(`the head block ${end} (${head.hash}) asked by its hash: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`));
+    }
+    const fromPages = logs.filter((l) => l.blockNumber === end).map(id).sort().join(',');
+    const fromHead = atHead.map(id).sort().join(',');
+    const outside = logs.find((l) => l.blockNumber === null || l.blockNumber < start || l.blockNumber > end);
+    if (fromPages !== fromHead || outside) {
+      throw new IncompleteLogScanError(what, start, end, [end, end], pages, pages + 1, new Error(outside
+        ? `a page returned a log of block ${outside.blockNumber}, outside the window`
+        : `the pages and the head block ${end} asked by its hash disagree (${atHead.length} vs ${logs.filter((l) => l.blockNumber === end).length} logs): the RPC answered from nodes at different heights`));
+    }
+  }
   return logs.map((l) => ({
     txHash: l.transactionHash!,
     blockNumber: l.blockNumber!,

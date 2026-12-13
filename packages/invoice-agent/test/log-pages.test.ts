@@ -116,7 +116,7 @@ before(async () => {
     for await (const c of req) body += c;
     const msgs = JSON.parse(body) as { id?: number; method?: string; params?: [{ fromBlock?: string; toBlock?: string }] } | Array<{ id?: number; method?: string; params?: [{ fromBlock?: string; toBlock?: string }] }>;
     for (const msg of Array.isArray(msgs) ? msgs : [msgs]) {
-      if (msg.method !== 'eth_getLogs') continue;
+      if (msg.method !== 'eth_getLogs' || msg.params?.[0].fromBlock === undefined) continue; // a blockHash query is one block
       const f = BigInt(msg.params![0].fromBlock!), t = BigInt(msg.params![0].toBlock!);
       ranges.push([f, t]);
       const error = t - f + 1n > 1000n ? 'block range too large, max range: 1000' : failFrom !== undefined && f >= failFrom ? 'upstream timeout' : undefined;

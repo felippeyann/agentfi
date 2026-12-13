@@ -19,7 +19,7 @@
  */
 import { existsSync } from 'node:fs';
 import { getAddress, type Hex, type TransactionReceipt } from 'viem';
-import { assertNodeChain, fundsSource, publicClientFor, receiptOf, transfersFrom, transfersIn, type ChainConfig, type TransferLog } from './chain.js';
+import { assertNodeChain, fundsSource, IncompleteLogScanError, publicClientFor, receiptOf, transfersFrom, transfersIn, type ChainConfig, type TransferLog } from './chain.js';
 import { describeRule, explorerTx, judgeFinality, ruleFor, type Finality } from './finality.js';
 import { formatUnits6 } from './invoice.js';
 import { Ledger, type PaymentRow } from './ledger.js';
@@ -92,6 +92,13 @@ export async function verifyInvoice(chain: ChainConfig, mandate: Mandate, ledger
   const block = await publicClientFor(chain).getBlock({ blockNumber: receipt.blockNumber });
   const match = transfersIn(chain, receipt).filter((t) => t.from === source && t.to === getAddress(row.pay_to) && t.value === BigInt(row.amount));
   const allToPayee = await transfersFrom(chain, source, row.pay_to);
+  // The count must contain this invoice's own transfer, read just above from its receipt: a count without it came
+  // (at least in part) from a node that has not seen that block, and may miss a duplicate as well. Nothing is verified.
+  const own = match.length === 1 ? match[0]! : undefined;
+  if (receipt.status === 'success' && own && !allToPayee.some((t) => t.txHash.toLowerCase() === own.txHash.toLowerCase() && t.logIndex === own.logIndex)) {
+    throw new IncompleteLogScanError(`the Transfer logs from ${source} to ${row.pay_to}`, chain.logsFromBlock ?? 0n, receipt.blockNumber, [receipt.blockNumber, receipt.blockNumber], 0, 1,
+      new Error(`the count does not contain this invoice's own transfer (tx ${own.txHash}, block ${receipt.blockNumber}): the RPC answered the log pages from a node that is behind`));
+  }
   const vault = settlement
     ? checkVault(chain, id, settlement, settledEventsIn(chain, receipt).find((e) => e.invoiceId === id), { settled: receipt.status === 'success', amount: BigInt(row.amount), payTo: row.pay_to, blockNumber: receipt.blockNumber, agent: mandate.payer })
     : undefined;
