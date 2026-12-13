@@ -36,7 +36,7 @@ import { describeRule, explorerTx, judgeFinality, ruleFor } from './finality.js'
 import { formatUnits6 } from './invoice.js';
 import { Ledger } from './ledger.js';
 import { loadMandate, saveMandate, type Mandate } from './mandate.js';
-import { inquireInvoice, verifyInvoice } from './inquiry.js';
+import { InconsistentChainReadError, inquireInvoice, verifyInvoice } from './inquiry.js';
 import { blockers, chainLabel, describeVault, parseAmount, planOperatorAction, printable, renderPlan, rpcUrlProblem, shellQuote, type OperatorAction } from './operator.js';
 import { InvoicePayer } from './payer.js';
 
@@ -144,7 +144,8 @@ async function main(): Promise<number> {
       v = id ? await verifyInvoice(cfg.chain, m, ledger, id) : undefined;
     } catch (e) {
       // A log page the RPC refused: the duplicate count is unknown, so this is NOT a verification (exit 1).
-      if (e instanceof IncompleteLogScanError) {
+      // Two reads that disagree (one node behind): no verdict either, and never a "mismatch" (exit 1, not verified).
+      if (e instanceof IncompleteLogScanError || e instanceof InconsistentChainReadError) {
         console.log(`${id}: NOT VERIFIED on chain ${cfg.chain.chainId}: ${e.message}`);
         return 1;
       }
