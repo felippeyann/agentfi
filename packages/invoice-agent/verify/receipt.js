@@ -14,6 +14,7 @@
 // Version 2 adds `request`: the vendor's EIP-712 signed payment request the agent paid (verify/request.js). Checking
 // it is opt-in (`eip712` in checkReceipt; `--request` in the CLI); a version 1 receipt stays valid without it.
 
+import { bloomMayContainAll, isBloom, logsFitBloom } from './bloom.js';
 import { checkSignedRequest, receiptRequest, requestProblems } from './request.js';
 import { isAddress, TOPICS, units6, verifyInvoice } from './verify.js';
 
@@ -141,13 +142,42 @@ const blockNo = (h) => {
 };
 
 /**
+ * Is the node's receipt of transaction T one complete, self-consistent answer about T? `undefined` if so, otherwise
+ * what is wrong. Nothing here proves a payment or its absence; it only decides whether the answer may be used as
+ * evidence at all:
+ *   - complete: block number, block hash, status 0x0/0x1, transactionHash, logsBloom, and logs that each carry an
+ *     address, topics and a log index;
+ *   - about T: its transactionHash is T (an RPC that answers with the receipt of another transaction says nothing
+ *     about T), and every log that names a transaction or a block names T and the receipt's block;
+ *   - whole: the logs' indexes are consecutive (a gap is a log left out), and every log's address and topics are in the
+ *     receipt's own bloom (an honest bloom has no false negatives).
+ * A faulty RPC that forges the logs AND the bloom consistently passes all of this: the check trusts complete answers.
+ */
+function receiptAnswerProblem(txr, T) {
+  const logs = Array.isArray(txr.logs) ? txr.logs : undefined;
+  const complete = Number.isSafeInteger(blockNo(txr.blockNumber)) && isHash(txr.blockHash) && (txr.status === '0x1' || txr.status === '0x0')
+    && isHash(txr.transactionHash) && isBloom(txr.logsBloom) && logs !== undefined
+    && logs.every((l) => l && typeof l === 'object' && isAddress(l.address) && Array.isArray(l.topics) && l.topics.every(isHash) && Number.isSafeInteger(blockNo(l.logIndex)));
+  if (!complete) return 'incomplete (block, block hash, status, transaction hash, logs bloom or logs missing)';
+  if (lower(txr.transactionHash) !== lower(T)) return `about another transaction (${txr.transactionHash})`;
+  if (logs.some((l) => (l.transactionHash != null && lower(l.transactionHash) !== lower(T)) || (l.blockHash != null && lower(l.blockHash) !== lower(txr.blockHash)))) {
+    return 'not one answer (a log names another transaction or block)';
+  }
+  const idx = logs.map((l) => blockNo(l.logIndex)).sort((a, b) => a - b);
+  if (idx.some((n, i) => i > 0 && n !== idx[i - 1] + 1)) return 'missing logs (its log indexes have a gap)';
+  if (!logsFitBloom(txr.logsBloom, logs)) return 'not one answer (a log is missing from its own logs bloom)';
+  return undefined;
+}
+
+/**
  * Your vault, on this node, has no settlement of your invoice. That alone does not tell a receipt that is false from a
  * node that has not seen the payment yet, so the node is asked about the receipt's OWN transaction and block:
  *   - the node knows the transaction: its block is a fact. A block (or block hash) other than the receipt's is a
  *     proven divergence (mismatch); the declared block, and the transaction's own receipt (its logs, in that block)
  *     shows it did not settle your invoice: proven not_paid. If its logs show it DID settle it, the vault read came
- *     from a node that disagrees (behind, or another node of a balanced RPC): inconclusive. An incomplete receipt
- *     (no block hash, status or logs) is inconclusive too;
+ *     from a node that disagrees (behind, or another node of a balanced RPC): inconclusive. A receipt that is
+ *     incomplete, about another transaction or not self-consistent (receiptAnswerProblem), or whose logs bloom says
+ *     the event may be there while its logs do not carry it, is inconclusive too;
  *   - the node does not know it, but has the declared block height: a block hash other than the receipt's is a proven
  *     divergence (mismatch); the same hash without the transaction is a node that cannot answer (inconclusive);
  *   - the node does not know it and is below the declared block: it may be behind (a genuine receipt) or the receipt
@@ -164,12 +194,14 @@ async function evidenceForUnsettled(rpc, r, v, { bad, done }) {
     return done('inconclusive', `Inconclusive: ${none}, and the node did not answer about the receipt's transaction (${short(e)}). Nothing is concluded.`, { verdict: v, evidence: 'unavailable' });
   }
   if (txr) {
-    // An incomplete answer (no block, block hash, status or logs) is no evidence either way.
-    const b = blockNo(txr.blockNumber);
-    if (!Number.isSafeInteger(b) || !isHash(txr.blockHash) || (txr.status !== '0x1' && txr.status !== '0x0') || !Array.isArray(txr.logs)) {
-      bad(`the node's receipt of transaction ${T} is incomplete (block, block hash, status or logs missing)`);
-      return done('inconclusive', `Inconclusive: ${none}, and the node's answer about transaction ${T} is incomplete. Nothing is concluded; try again.`, { verdict: v, evidence: 'unavailable' });
+    // An answer that is incomplete, about another transaction, or not self-consistent is no evidence either way: not
+    // for a mismatch, not for a not_paid.
+    const problem = receiptAnswerProblem(txr, T);
+    if (problem) {
+      bad(`the node's receipt of transaction ${T} is ${problem}`);
+      return done('inconclusive', `Inconclusive: ${none}, and the node's answer about transaction ${T} is ${problem}. Nothing is concluded; try again (later, or another RPC).`, { verdict: v, evidence: 'unavailable' });
     }
+    const b = blockNo(txr.blockNumber);
     if (b !== D || lower(txr.blockHash) !== lower(r.payment.blockHash)) {
       bad(`transaction ${T} is in block ${b} (${txr.blockHash}) on this node, not in block ${D} (${r.payment.blockHash}) as the receipt says`);
       return done('mismatch', `Proven divergence: transaction ${T} is in block ${b} on this chain, not in block ${D} as the receipt says, and ${none}. Do not mark the invoice paid with this file.`, { verdict: v, evidence: 'transaction', chainTx: { blockNumber: b, blockHash: txr.blockHash, status: txr.status } });
@@ -184,6 +216,13 @@ async function evidenceForUnsettled(rpc, r, v, { bad, done }) {
     if (settledByTx) {
       bad(`transaction ${T} in block ${D} settled your invoice (its InvoiceSettled event), but the vault read said it is not settled: the RPC's answers disagree`);
       return done('inconclusive', `Inconclusive: transaction ${T} in block ${D} settled "${v.invoiceId}" in your vault (its receipt carries the InvoiceSettled event), but ${none}: the RPC answered from nodes that disagree (a load balancer, or a node that is behind). Nothing is concluded; try again (later, or another RPC).`, { verdict: v, evidence: 'transaction' });
+    }
+    // The logs do not carry the event. If the receipt's own bloom says your vault, the InvoiceSettled topic and your
+    // invoice key may all be in its logs, the logs and the bloom disagree (logs left out): no verdict. The bloom has
+    // false positives, so this can also turn a rare not_paid into a retry; it never turns anything into a settle.
+    if (bloomMayContainAll(txr.logsBloom, [v.vault, TOPICS.invoiceSettled, key])) {
+      bad(`transaction ${T}'s logs bloom says your vault's InvoiceSettled event with your invoice key may be in its logs, but its logs do not carry it`);
+      return done('inconclusive', `Inconclusive: ${none}, and the node's receipt of transaction ${T} is not consistent: its logs bloom says the transaction may have settled "${v.invoiceId}" in your vault, but its logs do not carry that event. Nothing is concluded; try again (later, or another RPC).`, { verdict: v, evidence: 'unavailable' });
     }
     bad(`transaction ${T} is in block ${D} as declared, but did not settle your invoice in your vault`);
     return done('not_paid', `The chain does not back this receipt: transaction ${T} exists in block ${D} as declared, but ${none} (status ${txr.status}). It is not the payment of this invoice.`, { verdict: v, evidence: 'transaction' });
