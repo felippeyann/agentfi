@@ -162,6 +162,8 @@ async function evidenceForUnsettled(rpc, r, v, { bad, done }) {
   // A block that differs from the receipt's is a proven divergence only where this node holds that block as final:
   // above its finalized block a node may be on a short-lived fork. undefined when final; otherwise why not. One more
   // read, only on the way to a mismatch. A node stuck on a fork BELOW its own finalized block is not caught by this.
+  // It is a separate call: through a load-balanced RPC the finalized block may come from another backend than the
+  // receipt or the block did (review F1R P-D), so this holds per node, not per RPC.
   const notFinalOnNode = async (n) => {
     let fin;
     try {

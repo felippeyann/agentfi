@@ -287,6 +287,9 @@ describe('the settle path counts Transfer logs only in one complete receipt that
       ['no logsBloom', degraded(({ logsBloom: _b, ...r }) => r)],
       ['zero bloom with the logs present', degraded((r) => ({ ...r, logsBloom: '0x' + '0'.repeat(512) }))],
       ['logs without InvoiceSettled, bloom recomputed', degraded((r) => consistent(r, withoutEvent(r)))],
+      // Review F1R R1: the event is there, but at another log index than the one eth_getLogs returned it at (every
+      // index shifted by one: still consecutive, the bloom unchanged). Not the event the node found: the answers disagree.
+      ['every logIndex shifted by one (the event at another log index)', degraded((r) => ({ ...r, logs: r.logs.map((l) => ({ ...l, logIndex: '0x' + (Number(BigInt(l.logIndex as string)) + 1).toString(16) })) }))],
       ['RPC error', async () => { throw new Error('eth_getTransactionReceipt: internal error'); }],
       ['null', async () => null],
     ];
