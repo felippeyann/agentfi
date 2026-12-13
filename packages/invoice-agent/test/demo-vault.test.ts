@@ -30,14 +30,19 @@ it('demo:vault: pause, then revoke in one transaction (vault:NotAgent), then a n
   for (let i = 0; i < 20 && !(await isFree(agentPort + 1)); i++) agentPort = await freePort();
   const transcript = join(mkdtempSync(join(tmpdir(), 'invoice-agent-demo-vault-')), 'transcript.txt');
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('INVOICE_')));
+  // stderr is kept: a demo that dies before its first step (a port taken between freePort and the bind, Anvil slow to
+  // start under load) writes its reason only there, and the transcript alone then shows just the header. DEMO_VERBOSE
+  // forwards the agent's own stderr too (why it did not answer /health).
+  let stderr = '';
   const code = await new Promise<number | null>((resolve) => {
     const c = spawn(process.execPath, ['--import', 'tsx', 'src/demo.ts', '--vault'], {
-      cwd: PKG, env: { ...env, DEMO_ANVIL_PORT: String(anvilPort), DEMO_AGENT_PORT: String(agentPort), DEMO_TRANSCRIPT: transcript }, stdio: 'ignore',
+      cwd: PKG, env: { ...env, DEMO_ANVIL_PORT: String(anvilPort), DEMO_AGENT_PORT: String(agentPort), DEMO_TRANSCRIPT: transcript, DEMO_VERBOSE: '1' }, stdio: ['ignore', 'ignore', 'pipe'],
     });
-    c.on('exit', resolve);
+    c.stderr!.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
+    c.on('close', resolve);
   });
   const text = readFileSync(transcript, 'utf8');
-  assert.equal(code, 0, text.slice(-3000));
+  assert.equal(code, 0, `${text.slice(-3000)}\n--- stderr (ports ${anvilPort}, ${agentPort}, ${agentPort + 1}) ---\n${stderr}`);
   assert.match(text, /OK: every invariant held\./);
   assert.doesNotMatch(text, /INVARIANT BROKEN/);
   assert.match(text, /10\. Instant revocation/);
