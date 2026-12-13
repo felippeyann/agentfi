@@ -86,10 +86,18 @@ Read the `RESULT {json}` line, not only the exit code:
 
 ## 5. Known limits that affect a caller
 
-- One RPC per check. A receipt that is genuine can be `inconclusive` on a node that is behind (retry), and a
-  load-balanced RPC whose backends are at different heights can answer the vault read and the transaction lookup from
-  different backends; the check does not pin one block for both reads. Use an RPC that is consistent per client, or
-  confirm a `not_paid` with a second RPC before telling the payer.
+- One RPC per check. A receipt that is genuine can be `inconclusive` on a node that is behind (retry). A
+  load-balanced RPC whose backends are at different heights can answer the vault read and the transaction lookup
+  from different backends; the check then answers `inconclusive` (retry), not `not_paid`: a `not_paid` rests on the
+  transaction's own receipt (its logs, in its own block) showing that it did not settle your invoice, and only when
+  that receipt is complete and consistent (the transaction asked for, its logs agreeing with its own logs bloom).
+  A `mismatch` because the transaction or the declared block is elsewhere rests on a block the node holds as final.
+  The check trusts the RPC's answers once they are complete and consistent: an RPC that forges the logs together
+  with a matching bloom is believed. If you suspect a faulty RPC, confirm a `not_paid` with another one before
+  telling the payer.
+- `inconclusive` is never a settle, and it is not always a genuine payment: a forged receipt can also come back
+  `inconclusive` (the bloom is a filter with false positives, and a node on a short fork answers like one behind).
+  Cap the retries and hand the receipt to a person, as `ap.mjs` does.
 - `--json` does not change any decision: it is the same result in a stable shape.
 - Amounts are base units (`amountUnits` `"1000000"` for 1.00 of a 6-decimal token): `"1.00"` is `invalid`, `"1"` is a
   1-unit amount and therefore `divergent`.
