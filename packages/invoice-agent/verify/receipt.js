@@ -14,9 +14,9 @@
 // Version 2 adds `request`: the vendor's EIP-712 signed payment request the agent paid (verify/request.js). Checking
 // it is opt-in (`eip712` in checkReceipt; `--request` in the CLI); a version 1 receipt stays valid without it.
 
-import { bloomMayContainAll, isBloom, logsFitBloom } from './bloom.js';
+import { bloomMayContainAll } from './bloom.js';
 import { checkSignedRequest, receiptRequest, requestProblems } from './request.js';
-import { isAddress, TOPICS, units6, verifyInvoice } from './verify.js';
+import { isAddress, receiptAnswerProblem, TOPICS, units6, verifyInvoice } from './verify.js';
 
 export const RECEIPT_FORMAT = 'agentfi.invoice-receipt';
 /** The version buildReceipt writes without a request; with one it writes RECEIPT_VERSION_SIGNED. */
@@ -140,34 +140,6 @@ const blockNo = (h) => {
     return NaN;
   }
 };
-
-/**
- * Is the node's receipt of transaction T one complete, self-consistent answer about T? `undefined` if so, otherwise
- * what is wrong. Nothing here proves a payment or its absence; it only decides whether the answer may be used as
- * evidence at all:
- *   - complete: block number, block hash, status 0x0/0x1, transactionHash, logsBloom, and logs that each carry an
- *     address, topics and a log index;
- *   - about T: its transactionHash is T (an RPC that answers with the receipt of another transaction says nothing
- *     about T), and every log that names a transaction or a block names T and the receipt's block;
- *   - whole: the logs' indexes are consecutive (a gap is a log left out), and every log's address and topics are in the
- *     receipt's own bloom (an honest bloom has no false negatives).
- * A faulty RPC that forges the logs AND the bloom consistently passes all of this: the check trusts complete answers.
- */
-function receiptAnswerProblem(txr, T) {
-  const logs = Array.isArray(txr.logs) ? txr.logs : undefined;
-  const complete = Number.isSafeInteger(blockNo(txr.blockNumber)) && isHash(txr.blockHash) && (txr.status === '0x1' || txr.status === '0x0')
-    && isHash(txr.transactionHash) && isBloom(txr.logsBloom) && logs !== undefined
-    && logs.every((l) => l && typeof l === 'object' && isAddress(l.address) && Array.isArray(l.topics) && l.topics.every(isHash) && Number.isSafeInteger(blockNo(l.logIndex)));
-  if (!complete) return 'incomplete (block, block hash, status, transaction hash, logs bloom or logs missing)';
-  if (lower(txr.transactionHash) !== lower(T)) return `about another transaction (${txr.transactionHash})`;
-  if (logs.some((l) => (l.transactionHash != null && lower(l.transactionHash) !== lower(T)) || (l.blockHash != null && lower(l.blockHash) !== lower(txr.blockHash)))) {
-    return 'not one answer (a log names another transaction or block)';
-  }
-  const idx = logs.map((l) => blockNo(l.logIndex)).sort((a, b) => a - b);
-  if (idx.some((n, i) => i > 0 && n !== idx[i - 1] + 1)) return 'missing logs (its log indexes have a gap)';
-  if (!logsFitBloom(txr.logsBloom, logs)) return 'not one answer (a log is missing from its own logs bloom)';
-  return undefined;
-}
 
 /**
  * Your vault, on this node, has no settlement of your invoice. That alone does not tell a receipt that is false from a

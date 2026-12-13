@@ -249,3 +249,50 @@ describe('a not_paid rests only on one complete answer about the receipt\'s own 
     assert.deepEqual(wrong, []);
   });
 });
+
+// ---- F2R P2: the same rule on the settle path (verify.js), with the vault read up to date ----
+
+describe('the settle path counts Transfer logs only in one complete receipt that carries the event it was found by', () => {
+  let W: Awaited<ReturnType<typeof paidInvoice>>;
+  before(async () => {
+    W = await paidInvoice('INV-F1-P2');
+  });
+  /** One up-to-date node; only eth_getTransactionReceipt degraded. */
+  const upToDate = (fn: (params: unknown[]) => unknown): Rpc => async (m, p = []) => (m === 'eth_getTransactionReceipt' ? fn(p) : real(m, p));
+  const run = async (name: string, rpc: Rpc) => {
+    const v = await verifyInvoice({ rpc, vault: W.vault, invoiceId: 'INV-F1-P2', vendorId: 'acme', chainId: 31337 });
+    const c = await checkReceipt({ rpc, receipt: W.receipt, expected: W.expected() });
+    results[`settle path, genuine, receipt: ${name}`] = `${v.state} → ${c.state}/${c.decision}`;
+    return { v, c };
+  };
+
+  it('degraded receipts of the settling transaction: cannot_verify_now (retry), never mismatch, never settle', async () => {
+    const cases: Array<[string, (params: unknown[]) => unknown]> = [
+      ['logs: []', degraded((r) => ({ ...r, logs: [] }))],
+      ['logs without InvoiceSettled', degraded((r) => ({ ...r, logs: withoutEvent(r) }))],
+      ['logs without the Transfer', degraded((r) => ({ ...r, logs: r.logs.filter((l) => l.topics[0] !== TOPICS.transfer) }))],
+      ['another tx\'s receipt', async () => real('eth_getTransactionReceipt', [W.plain.transactionHash])],
+      ['no status', degraded(({ status: _s, ...r }) => r)],
+      ['no logsBloom', degraded(({ logsBloom: _b, ...r }) => r)],
+      ['zero bloom with the logs present', degraded((r) => ({ ...r, logsBloom: '0x' + '0'.repeat(512) }))],
+      ['logs without InvoiceSettled, bloom recomputed', degraded((r) => consistent(r, withoutEvent(r)))],
+      ['RPC error', async () => { throw new Error('eth_getTransactionReceipt: internal error'); }],
+      ['null', async () => null],
+    ];
+    const wrong: string[] = [];
+    for (const [name, fn] of cases) {
+      const { v, c } = await run(name, upToDate(fn));
+      if (v.state !== 'cannot_verify_now' || c.state !== 'inconclusive') wrong.push(`${name}: page ${v.state}, check ${c.state}: ${v.answer}`);
+    }
+    assert.deepEqual(wrong, []);
+  });
+
+  it('control: the honest receipt is paid_verified / settle; a CONSISTENT forgery without the Transfer (bloom recomputed) is still a mismatch (documented limit)', async () => {
+    const honest = await run('honest', real);
+    assert.equal(honest.v.state, 'paid_verified', honest.v.answer);
+    assert.equal(honest.c.state, 'settle', honest.c.answer);
+    const forged = await run('logs without the Transfer, bloom recomputed', upToDate(degraded((r) => consistent(r, r.logs.filter((l) => l.topics[0] !== TOPICS.transfer)))));
+    assert.equal(forged.v.state, 'mismatch', forged.v.answer);
+    assert.equal(forged.c.state, 'mismatch', forged.c.answer);
+  });
+});
