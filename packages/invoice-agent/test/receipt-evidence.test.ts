@@ -296,3 +296,59 @@ describe('the settle path counts Transfer logs only in one complete receipt that
     assert.equal(forged.c.state, 'mismatch', forged.c.answer);
   });
 });
+
+// ---- F2R P3: a mismatch from one node rests on a block that node holds as final ----
+
+describe('a block that differs from the receipt\'s rejects only where the node holds it as final', () => {
+  let W: Awaited<ReturnType<typeof paidInvoice>>;
+  let forged: Receipt;
+  before(async () => {
+    W = await paidInvoice('INV-F1-P3');
+    forged = structuredClone(W.receipt);
+    forged.invoice.id = 'INV-F1-P3-NEVER';
+  });
+  const blockNum = async (tag: string) => Number(BigInt(((await real('eth_getBlockByNumber', [tag, false])) as { number: string }).number));
+  /** The transaction's receipt as a node on another branch would give it: block n, a hash of its own, logs moved too. */
+  const movedTo = (n: number) => degraded((r) => {
+    const hash = '0x' + 'ab'.repeat(32);
+    const blockNumber = '0x' + n.toString(16);
+    return { ...r, blockNumber, blockHash: hash, logs: r.logs.map((l) => ({ ...l, blockNumber, blockHash: hash })) };
+  });
+  const check = async (name: string, rpc: Rpc, receipt: Receipt, expected: ExpectedInvoice) => {
+    const c = await checkReceipt({ rpc, receipt, expected });
+    results[`P3 ${name}`] = `${c.state}/${c.decision}`;
+    return c;
+  };
+
+  it('the node puts the transaction in a block above its finalized one: inconclusive (was mismatch)', async () => {
+    const head = await blockNum('latest');
+    const c = await check('genuine, vault behind, tx moved above finalized', vaultBehind(W.beforePayment, { eth_getTransactionReceipt: movedTo(head) }), W.receipt, W.expected());
+    assert.equal(c.state, 'inconclusive', c.answer);
+    assert.equal(c.evidence, 'transaction');
+  });
+
+  it('the node puts it in another FINALIZED block: still mismatch (a node on a fork below its own finality is not caught)', async () => {
+    const c = await check('genuine, vault behind, tx moved to another finalized block', vaultBehind(W.beforePayment, { eth_getTransactionReceipt: movedTo(W.receipt.payment.blockNumber + 1) }), W.receipt, W.expected());
+    assert.equal(c.state, 'mismatch', c.answer);
+  });
+
+  it('the node cannot give its finalized block: inconclusive, never a mismatch', async () => {
+    const noFinal = (r: unknown[]) => ((r as unknown[])[0] === 'finalized' ? null : real('eth_getBlockByNumber', r));
+    const failing = (r: unknown[]) => { if ((r as unknown[])[0] === 'finalized') throw new Error('eth_getBlockByNumber: unknown block tag'); return real('eth_getBlockByNumber', r); };
+    for (const [name, fn] of [['null', noFinal], ['error', failing]] as const) {
+      const c = await check(`genuine, vault behind, tx moved to another finalized block, finalized ${name}`, vaultBehind(W.beforePayment, { eth_getTransactionReceipt: movedTo(W.receipt.payment.blockNumber + 1), eth_getBlockByNumber: fn }), W.receipt, W.expected());
+      assert.equal(c.state, 'inconclusive', `${name}: ${c.answer}`);
+    }
+  });
+
+  it('a forged receipt naming an unknown transaction in a block with another hash: mismatch if that block is final, inconclusive if not', async () => {
+    const unknownTx = (D: number) => { const f = structuredClone(forged); f.payment.txHash = '0x' + 'ef'.repeat(32); f.payment.blockNumber = D; f.payment.blockHash = '0x' + 'cd'.repeat(32); return f; };
+    const final = await check('forged, unknown tx, final block with another hash', real, unknownTx(W.receipt.payment.blockNumber), W.expected('INV-F1-P3-NEVER'));
+    assert.equal(final.state, 'mismatch', final.answer);
+    assert.equal(final.evidence, 'block');
+    const head = await blockNum('latest');
+    const recent = await check('forged, unknown tx, non-final block with another hash', real, unknownTx(head), W.expected('INV-F1-P3-NEVER'));
+    assert.equal(recent.state, 'inconclusive', recent.answer);
+    assert.equal(recent.evidence, 'block');
+  });
+});

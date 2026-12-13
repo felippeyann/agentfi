@@ -145,13 +145,13 @@ const blockNo = (h) => {
  * Your vault, on this node, has no settlement of your invoice. That alone does not tell a receipt that is false from a
  * node that has not seen the payment yet, so the node is asked about the receipt's OWN transaction and block:
  *   - the node knows the transaction: its block is a fact. A block (or block hash) other than the receipt's is a
- *     proven divergence (mismatch); the declared block, and the transaction's own receipt (its logs, in that block)
+ *     proven divergence (mismatch) if the node holds that block as final (otherwise inconclusive); the declared block, and the transaction's own receipt (its logs, in that block)
  *     shows it did not settle your invoice: proven not_paid. If its logs show it DID settle it, the vault read came
  *     from a node that disagrees (behind, or another node of a balanced RPC): inconclusive. A receipt that is
  *     incomplete, about another transaction or not self-consistent (receiptAnswerProblem), or whose logs bloom says
  *     the event may be there while its logs do not carry it, is inconclusive too;
  *   - the node does not know it, but has the declared block height: a block hash other than the receipt's is a proven
- *     divergence (mismatch); the same hash without the transaction is a node that cannot answer (inconclusive);
+ *     divergence (mismatch) if that block is final on the node (otherwise inconclusive); the same hash without the transaction is a node that cannot answer (inconclusive);
  *   - the node does not know it and is below the declared block: it may be behind (a genuine receipt) or the receipt
  *     may name a transaction that does not exist (a forged one, e.g. a block in the future). One source cannot tell
  *     these apart: inconclusive, with that uncertainty spelled out. The height difference alone never rejects.
@@ -159,6 +159,19 @@ const blockNo = (h) => {
 async function evidenceForUnsettled(rpc, r, v, { bad, done }) {
   const D = r.payment.blockNumber, T = r.payment.txHash;
   const none = `your vault has no settlement of "${v.invoiceId}" on this node`;
+  // A block that differs from the receipt's is a proven divergence only where this node holds that block as final:
+  // above its finalized block a node may be on a short-lived fork. undefined when final; otherwise why not. One more
+  // read, only on the way to a mismatch. A node stuck on a fork BELOW its own finalized block is not caught by this.
+  const notFinalOnNode = async (n) => {
+    let fin;
+    try {
+      fin = blockNo((await rpc('eth_getBlockByNumber', ['finalized', false]))?.number);
+    } catch (e) {
+      return `its finalized block could not be read: ${short(e)}`;
+    }
+    if (!Number.isSafeInteger(fin)) return 'it returned no finalized block';
+    return n <= fin ? undefined : `its finalized block is ${fin}`;
+  };
   let txr, head;
   try {
     [txr, head] = await Promise.all([rpc('eth_getTransactionReceipt', [T]), rpc('eth_blockNumber').then((h) => Number(BigInt(h)))]);
@@ -175,6 +188,11 @@ async function evidenceForUnsettled(rpc, r, v, { bad, done }) {
     }
     const b = blockNo(txr.blockNumber);
     if (b !== D || lower(txr.blockHash) !== lower(r.payment.blockHash)) {
+      const notFinal = await notFinalOnNode(b);
+      if (notFinal) {
+        bad(`transaction ${T} is in block ${b} on this node, not in block ${D} as the receipt says, but block ${b} is not final on this node (${notFinal})`);
+        return done('inconclusive', `Inconclusive: transaction ${T} is in block ${b} on this node, not in block ${D} as the receipt says, but this node does not hold block ${b} as final (${notFinal}), and ${none}. A node on a short-lived fork would answer this way. Nothing is concluded; try again (later, or another RPC).`, { verdict: v, evidence: 'transaction' });
+      }
       bad(`transaction ${T} is in block ${b} (${txr.blockHash}) on this node, not in block ${D} (${r.payment.blockHash}) as the receipt says`);
       return done('mismatch', `Proven divergence: transaction ${T} is in block ${b} on this chain, not in block ${D} as the receipt says, and ${none}. Do not mark the invoice paid with this file.`, { verdict: v, evidence: 'transaction', chainTx: { blockNumber: b, blockHash: txr.blockHash, status: txr.status } });
     }
@@ -207,6 +225,11 @@ async function evidenceForUnsettled(rpc, r, v, { bad, done }) {
       return done('inconclusive', `Inconclusive: ${none}, the node does not know transaction ${T}, and it did not return block ${D} (${short(e)}). Nothing is concluded.`, { verdict: v, evidence: 'unavailable' });
     }
     if (blk?.hash && lower(blk.hash) !== lower(r.payment.blockHash)) {
+      const notFinal = await notFinalOnNode(D);
+      if (notFinal) {
+        bad(`block ${D} on this node is ${blk.hash}, not the receipt's ${r.payment.blockHash}, but it is not final on this node (${notFinal})`);
+        return done('inconclusive', `Inconclusive: block ${D} on this node is ${blk.hash}, not ${r.payment.blockHash} as the receipt says, but this node does not hold block ${D} as final (${notFinal}); it does not know transaction ${T} and ${none}. Nothing is concluded; try again (later, or another RPC).`, { verdict: v, evidence: 'block' });
+      }
       bad(`block ${D} on this chain is ${blk.hash}, not the receipt's ${r.payment.blockHash}`);
       return done('mismatch', `Proven divergence: block ${D} on this chain is ${blk.hash}, not ${r.payment.blockHash} as the receipt says; the node does not know transaction ${T} and ${none}. Do not mark the invoice paid with this file.`, { verdict: v, evidence: 'block' });
     }
