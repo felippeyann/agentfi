@@ -394,11 +394,24 @@ export async function transfersFrom(cfg: ChainConfig, from: string, to?: string)
   if (end >= start) {
     const pages = blockPages(start, end).length;
     const id = (l: { transactionHash: Hex | null; logIndex: number | null }) => `${l.transactionHash}:${l.logIndex}`;
-    let atHead: typeof logs;
-    try {
-      atHead = await client.getContractEvents({ ...filter, blockHash: head.hash });
-    } catch (e) {
-      throw new IncompleteLogScanError(what, start, end, [end, end], pages, pages + 1, new Error(`the head block ${end} (${head.hash}) asked by its hash: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`));
+    // The guarantee rests on the node REFUSING a block hash it does not have (EIP-234; Aevum answers -32000 "method
+    // handler crashed"). A non-standard node that answers [] for an unknown hash agrees with pages that are just as
+    // short, and a duplicate in the head block stays hidden (review F1R P-E.2). Asked twice: behind a load balancer the
+    // first try may reach a backend that has not seen the head block yet (P-E.4); a refusal never counts as zero logs.
+    let atHead: typeof logs | undefined;
+    let refused: unknown;
+    for (let attempt = 0; attempt < 2 && atHead === undefined; attempt++) {
+      try {
+        atHead = await client.getContractEvents({ ...filter, blockHash: head.hash });
+      } catch (e) {
+        refused = e;
+      }
+    }
+    if (atHead === undefined) {
+      // viem names a -32000 "Missing or invalid parameters", which reads as "no EIP-234": give the node's own words.
+      const said = (refused as { details?: unknown })?.details;
+      const detail = typeof said === 'string' && said ? said : refused instanceof Error ? (refused.message.split('\n')[0] ?? '') : String(refused);
+      throw new IncompleteLogScanError(what, start, end, [end, end], pages, pages + 1, new Error(`the head block ${end} asked by its hash was refused twice: "${detail.slice(0, 80)}" (the node may not have that block yet, or not serve eth_getLogs by blockHash)`));
     }
     const fromPages = logs.filter((l) => l.blockNumber === end).map(id).sort().join(',');
     const fromHead = atHead.map(id).sort().join(',');

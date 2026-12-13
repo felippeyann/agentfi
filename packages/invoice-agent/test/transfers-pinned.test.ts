@@ -42,8 +42,15 @@ type Msg = { jsonrpc: '2.0'; id: number; method: string; params?: Array<Record<s
 let anvil: ChildProcess;
 let proxy: Server;
 let proxyUrl = '';
-/** 'honest' | 'logs': every eth_getLogs from the node at `lagHead` | 'ranges': only range queries from it. */
-let mode: 'honest' | 'logs' | 'ranges' = 'honest';
+/**
+ * 'honest' | 'logs': every eth_getLogs from the node at `lagHead` | 'ranges': only range queries from it.
+ * Review F1R: 'crash': a query by block hash answers -32000 "method handler crashed" (the Aevum RPC's answer for a hash
+ * it does not know) | 'flaky': the same, only for the next `crashes` queries by hash | 'empty': like 'logs', but a
+ * non-standard node that answers [] for a hash it does not know | 'reindex': every log's logIndex shifted by one
+ * | 'norange': range queries answered from block 0 (a node that ignores fromBlock).
+ */
+let mode: 'honest' | 'logs' | 'ranges' | 'crash' | 'flaky' | 'empty' | 'reindex' | 'norange' = 'honest';
+let crashes = 0;
 let lagHead = 0n;
 const raw = async (method: string, params: unknown[] = []) => {
   const j = (await (await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result?: unknown; error?: { message: string } };
@@ -55,7 +62,10 @@ const raw = async (method: string, params: unknown[] = []) => {
 async function laggingLogs(f: Record<string, string>): Promise<unknown> {
   if (f.blockHash) {
     const b = (await raw('eth_getBlockByHash', [f.blockHash, false])) as { number: string } | null;
-    if (!b || BigInt(b.number) > lagHead) throw new Error('unknown block');
+    if (!b || BigInt(b.number) > lagHead) {
+      if (mode === 'empty') return [];
+      throw new Error('unknown block');
+    }
     return raw('eth_getLogs', [f]);
   }
   if (BigInt(f.fromBlock!) > lagHead) return [];
@@ -64,8 +74,15 @@ async function laggingLogs(f: Record<string, string>): Promise<unknown> {
 
 async function answer(m: Msg): Promise<object> {
   try {
-    const lag = m.method === 'eth_getLogs' && (mode === 'logs' || (mode === 'ranges' && !m.params![0]!.blockHash));
-    return { jsonrpc: '2.0', id: m.id, result: lag ? await laggingLogs(m.params![0]!) : await raw(m.method, m.params ?? []) };
+    const f = m.method === 'eth_getLogs' ? m.params![0]! : undefined;
+    if (f?.blockHash && (mode === 'crash' || (mode === 'flaky' && crashes-- > 0))) throw new Error('method handler crashed');
+    if (f && mode === 'reindex') {
+      const logs = (await raw('eth_getLogs', [f])) as Array<{ logIndex: string }>;
+      return { jsonrpc: '2.0', id: m.id, result: logs.map((l) => ({ ...l, logIndex: '0x' + (Number(BigInt(l.logIndex)) + 1).toString(16) })) };
+    }
+    if (f && mode === 'norange' && !f.blockHash) return { jsonrpc: '2.0', id: m.id, result: await raw('eth_getLogs', [{ ...f, fromBlock: '0x0' }]) };
+    const lag = f !== undefined && (mode === 'logs' || mode === 'empty' || (mode === 'ranges' && !f.blockHash));
+    return { jsonrpc: '2.0', id: m.id, result: lag ? await laggingLogs(f) : await raw(m.method, m.params ?? []) };
   } catch (e) {
     return { jsonrpc: '2.0', id: m.id, error: { code: -32000, message: (e as Error).message } };
   }
@@ -134,6 +151,13 @@ describe('transfersFrom: the count ends at one head block, pinned by hash', () =
     const blind = await ask('ranges only from a node behind the payment itself, no duplicate');
     assert.equal(blind.a.state, 'cannot_verify_now', blind.a.answer);
     assert.match(blind.a.error ?? '', /own transfer/);
+    // Review F1R R4: a count that has a log of the invoice's own transaction, but at another log index than the
+    // receipt's transfer, does not contain the own transfer (pages and head block agree: only that check decides).
+    mode = 'reindex';
+    const reindexed = await ask('every log at another logIndex (same transaction), no duplicate');
+    assert.equal(reindexed.count, '1');
+    assert.equal(reindexed.a.state, 'cannot_verify_now', reindexed.a.answer);
+    assert.match(reindexed.a.error ?? '', /own transfer/);
 
     // A duplicate payment to the same vendor (another ledger, a person): IN the head block.
     lagHead = BigInt((await raw('eth_blockNumber')) as string); // not pub.getBlockNumber(): viem caches it
@@ -149,6 +173,23 @@ describe('transfersFrom: the count ends at one head block, pinned by hash', () =
       assert.equal(hidden.a.state, 'cannot_verify_now', `${m}: ${hidden.a.answer}`);
       assert.match(hidden.a.error ?? '', /INCOMPLETE/);
     }
+    // Review F1R P-E: the Aevum RPC's answer for a block hash it does not know (-32000 "method handler crashed"):
+    // INCOMPLETE, never a count, and the message gives the node's words, not viem's "Missing or invalid parameters".
+    mode = 'crash';
+    const crashed = await ask('the query by hash answers -32000 "method handler crashed", duplicate in the head block');
+    assert.equal(crashed.count, 'INCOMPLETE');
+    assert.equal(crashed.a.state, 'cannot_verify_now', crashed.a.answer);
+    assert.match(crashed.a.error ?? '', /refused twice.*method handler crashed/);
+    // One refusal (a backend that has not seen the head yet), then an answer: the count is complete.
+    mode = 'flaky';
+    crashes = 1; // the inquiry's count is refused once, then answered on the second try
+    const flaky = await ask('the query by hash refused once, then answered, duplicate in the head block');
+    assert.equal(flaky.count, '2');
+    assert.equal(flaky.a.state, 'mismatch', flaky.a.answer);
+    // A non-standard node that answers [] for a hash it does not know hides the duplicate: the guarantee rests on the
+    // node refusing (Aevum does). Documented limit, recorded, not asserted as safe.
+    mode = 'empty';
+    await ask('every eth_getLogs from a node behind that answers [] for an unknown hash, duplicate in the head block (documented limit)');
 
     // The duplicate is now BELOW the head block.
     await raw('anvil_mine', ['0x5']);
@@ -162,5 +203,36 @@ describe('transfersFrom: the count ends at one head block, pinned by hash', () =
     const after = await ask('honest, duplicate below the head block');
     assert.equal(after.a.state, 'mismatch', after.a.answer);
     assert.equal(after.count, '2');
+  });
+
+  // Review F1R R2: a page that returns a log outside the window (a node that ignores fromBlock) is refused, even when
+  // the head block's answers agree.
+  it('a log outside the window makes the count INCOMPLETE', async () => {
+    const chainDef = makeChain({ rpcUrl: ANVIL, chainId: CHAIN_ID, token: '0x0000000000000000000000000000000000000000' });
+    const pub = createPublicClient({ chain: chainDef, transport: http(ANVIL) });
+    const wallet = createWalletClient({ account: privateKeyToAccount(PAYER_KEY), chain: chainDef, transport: http(ANVIL) });
+    const wait = async (hash: Hex) => pub.waitForTransactionReceipt({ hash });
+    const token = getAddress((await wait(await wallet.deployContract({ abi: LOCAL_TEST_USD8_ABI, bytecode: LOCAL_TEST_USD8_BYTECODE }))).contractAddress!);
+    await wait(await wallet.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'mint', args: [PAYER, 10_000_000n] }));
+    await wait(await wallet.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'transfer', args: [VENDOR, 1_000_000n] })); // before the window
+    const start = BigInt((await raw('eth_blockNumber')) as string) + 1n;
+    await wait(await wallet.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'transfer', args: [VENDOR, 1_000_000n] }));
+    await raw('anvil_mine', ['0x3']);
+    const viaProxy: ChainConfig = { rpcUrl: proxyUrl, chainId: CHAIN_ID, token, logsFromBlock: start };
+    const count = async (name: string) => {
+      let c: string;
+      try {
+        c = String((await transfersFrom(viaProxy, PAYER, VENDOR)).length);
+      } catch (e) {
+        c = e instanceof IncompleteLogScanError ? `INCOMPLETE: ${e.message.split('could not be read')[1] ?? e.message}` : `error ${(e as Error).message}`;
+      }
+      results[name] = `transfersFrom ${c}`;
+      return c;
+    };
+    mode = 'honest';
+    assert.equal(await count('window from the block after the first transfer, honest'), '1');
+    mode = 'norange';
+    assert.match(await count('a node that ignores fromBlock'), /^INCOMPLETE.*outside the window/);
+    mode = 'honest';
   });
 });
