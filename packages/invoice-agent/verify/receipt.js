@@ -15,7 +15,7 @@
 // it is opt-in (`eip712` in checkReceipt; `--request` in the CLI); a version 1 receipt stays valid without it.
 
 import { checkSignedRequest, receiptRequest, requestProblems } from './request.js';
-import { isAddress, units6, verifyInvoice } from './verify.js';
+import { isAddress, TOPICS, units6, verifyInvoice } from './verify.js';
 
 export const RECEIPT_FORMAT = 'agentfi.invoice-receipt';
 /** The version buildReceipt writes without a request; with one it writes RECEIPT_VERSION_SIGNED. */
@@ -132,12 +132,22 @@ export function compareClaims(r, x) {
 }
 
 const short = (e) => String(e?.message ?? e).split('\n')[0].slice(0, 160);
+const blockNo = (h) => {
+  try {
+    return Number(BigInt(h));
+  } catch {
+    return NaN;
+  }
+};
 
 /**
  * Your vault, on this node, has no settlement of your invoice. That alone does not tell a receipt that is false from a
  * node that has not seen the payment yet, so the node is asked about the receipt's OWN transaction and block:
  *   - the node knows the transaction: its block is a fact. A block (or block hash) other than the receipt's is a
- *     proven divergence (mismatch); the declared block, with no settlement of your invoice, is proven not_paid;
+ *     proven divergence (mismatch); the declared block, and the transaction's own receipt (its logs, in that block)
+ *     shows it did not settle your invoice: proven not_paid. If its logs show it DID settle it, the vault read came
+ *     from a node that disagrees (behind, or another node of a balanced RPC): inconclusive. An incomplete receipt
+ *     (no block hash, status or logs) is inconclusive too;
  *   - the node does not know it, but has the declared block height: a block hash other than the receipt's is a proven
  *     divergence (mismatch); the same hash without the transaction is a node that cannot answer (inconclusive);
  *   - the node does not know it and is below the declared block: it may be behind (a genuine receipt) or the receipt
@@ -154,10 +164,26 @@ async function evidenceForUnsettled(rpc, r, v, { bad, done }) {
     return done('inconclusive', `Inconclusive: ${none}, and the node did not answer about the receipt's transaction (${short(e)}). Nothing is concluded.`, { verdict: v, evidence: 'unavailable' });
   }
   if (txr) {
-    const b = Number(BigInt(txr.blockNumber));
+    // An incomplete answer (no block, block hash, status or logs) is no evidence either way.
+    const b = blockNo(txr.blockNumber);
+    if (!Number.isSafeInteger(b) || !isHash(txr.blockHash) || (txr.status !== '0x1' && txr.status !== '0x0') || !Array.isArray(txr.logs)) {
+      bad(`the node's receipt of transaction ${T} is incomplete (block, block hash, status or logs missing)`);
+      return done('inconclusive', `Inconclusive: ${none}, and the node's answer about transaction ${T} is incomplete. Nothing is concluded; try again.`, { verdict: v, evidence: 'unavailable' });
+    }
     if (b !== D || lower(txr.blockHash) !== lower(r.payment.blockHash)) {
       bad(`transaction ${T} is in block ${b} (${txr.blockHash}) on this node, not in block ${D} (${r.payment.blockHash}) as the receipt says`);
       return done('mismatch', `Proven divergence: transaction ${T} is in block ${b} on this chain, not in block ${D} as the receipt says, and ${none}. Do not mark the invoice paid with this file.`, { verdict: v, evidence: 'transaction', chainTx: { blockNumber: b, blockHash: txr.blockHash, status: txr.status } });
+    }
+    // The vault read above is not tied to any block (a load-balanced RPC may have served it from a node that is behind).
+    // The transaction's receipt is: the vault emits InvoiceSettled in the same call that records the settlement, so
+    // the receipt's own logs, in its own block, say whether THIS transaction settled your invoice. If it did, the two
+    // reads disagree: no verdict. Only a transaction proven not to have settled it below is not_paid.
+    const key = v.settlement?.invoiceKey;
+    if (!isHash(key)) return done('inconclusive', `Inconclusive: ${none}, and the vault did not return the invoice key to look for in transaction ${T}. Nothing is concluded; try again.`, { verdict: v, evidence: 'unavailable' });
+    const settledByTx = txr.status === '0x1' && txr.logs.some((l) => l && lower(l.address) === lower(v.vault) && Array.isArray(l.topics) && lower(l.topics[0]) === TOPICS.invoiceSettled && lower(l.topics[1]) === lower(key));
+    if (settledByTx) {
+      bad(`transaction ${T} in block ${D} settled your invoice (its InvoiceSettled event), but the vault read said it is not settled: the RPC's answers disagree`);
+      return done('inconclusive', `Inconclusive: transaction ${T} in block ${D} settled "${v.invoiceId}" in your vault (its receipt carries the InvoiceSettled event), but ${none}: the RPC answered from nodes that disagree (a load balancer, or a node that is behind). Nothing is concluded; try again (later, or another RPC).`, { verdict: v, evidence: 'transaction' });
     }
     bad(`transaction ${T} is in block ${D} as declared, but did not settle your invoice in your vault`);
     return done('not_paid', `The chain does not back this receipt: transaction ${T} exists in block ${D} as declared, but ${none} (status ${txr.status}). It is not the payment of this invoice.`, { verdict: v, evidence: 'transaction' });
