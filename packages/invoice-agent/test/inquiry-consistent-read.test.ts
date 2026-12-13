@@ -121,7 +121,7 @@ describe('ops verify / ops ask with a vault read from a node that is behind', ()
     const vaultBehind = async (params: unknown[]) => raw('eth_call', [params[0], params[1] === 'latest' ? lagHead : params[1]]);
     const askBoth = async (name: string, id: string, ledgerFile = ledgerPath) => {
       const a = await inquireInvoice(viaProxy, mandate, ledgerFile, id);
-      results[name] = `ask ${a.state}`;
+      results[name] = `ask ${a.state}${a.error ? ` (${a.error.slice(0, 90)})` : ''}`;
       return a;
     };
 
