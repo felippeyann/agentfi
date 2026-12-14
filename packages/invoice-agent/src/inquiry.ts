@@ -19,7 +19,7 @@
  */
 import { existsSync } from 'node:fs';
 import { getAddress, type Hex, type TransactionReceipt } from 'viem';
-import { assertNodeChain, fundsSource, publicClientFor, receiptOf, transfersFrom, transfersIn, type ChainConfig, type TransferLog } from './chain.js';
+import { assertNodeChain, fundsSource, IncompleteLogScanError, publicClientFor, receiptOf, transfersFrom, transfersIn, type ChainConfig, type TransferLog } from './chain.js';
 import { describeRule, explorerTx, judgeFinality, ruleFor, type Finality } from './finality.js';
 import { formatUnits6 } from './invoice.js';
 import { Ledger, type PaymentRow } from './ledger.js';
@@ -73,7 +73,15 @@ export interface Verification {
   vault?: VaultCheck;
 }
 
-/** The on-chain check behind `ops verify`. Reads only; RPC errors are thrown. */
+/** Two reads of the chain that cannot both be true of one node (e.g. one from a node that is behind): no verdict. */
+export class InconsistentChainReadError extends Error {
+  constructor(detail: string) {
+    super(`verification INCONCLUSIVE: ${detail}. Nothing is verified; run it again (later, or with another RPC).`);
+    this.name = 'InconsistentChainReadError';
+  }
+}
+
+/** The on-chain check behind `ops verify`. Reads only; RPC errors (and InconsistentChainReadError) are thrown. */
 export async function verifyInvoice(chain: ChainConfig, mandate: Mandate, ledger: Ledger, id: string): Promise<Verification | undefined> {
   const row = ledger.get(id);
   if (!row) return undefined;
@@ -92,8 +100,22 @@ export async function verifyInvoice(chain: ChainConfig, mandate: Mandate, ledger
   const block = await publicClientFor(chain).getBlock({ blockNumber: receipt.blockNumber });
   const match = transfersIn(chain, receipt).filter((t) => t.from === source && t.to === getAddress(row.pay_to) && t.value === BigInt(row.amount));
   const allToPayee = await transfersFrom(chain, source, row.pay_to);
+  // The count must contain this invoice's own transfer, read just above from its receipt: a count without it came
+  // (at least in part) from a node that has not seen that block, and may miss a duplicate as well. Nothing is verified.
+  const own = match.length === 1 ? match[0]! : undefined;
+  if (receipt.status === 'success' && own && !allToPayee.some((t) => t.txHash.toLowerCase() === own.txHash.toLowerCase() && t.logIndex === own.logIndex)) {
+    throw new IncompleteLogScanError(`the Transfer logs from ${source} to ${row.pay_to}`, chain.logsFromBlock ?? 0n, receipt.blockNumber, [receipt.blockNumber, receipt.blockNumber], 0, 1,
+      new Error(`the count does not contain this invoice's own transfer (tx ${own.txHash}, block ${receipt.blockNumber}): the RPC answered the log pages from a node that is behind`));
+  }
+  const evInReceipt = settlement ? settledEventsIn(chain, receipt).find((e) => e.invoiceId === id) : undefined;
+  // settlementOf is read at 'latest', with no block in common with the receipt. If it says "not settled" while this
+  // transaction's own receipt carries the vault's InvoiceSettled event of this invoice (same key), the two reads came
+  // from nodes that disagree (one behind, or a load balancer): no verdict, never a mismatch.
+  if (settlement && !settlement.settled && receipt.status === 'success' && evInReceipt && evInReceipt.invoiceKey.toLowerCase() === settlement.key.toLowerCase()) {
+    throw new InconsistentChainReadError(`the vault's settlementOf says invoice ${id} is NOT settled, but transaction ${row.tx_hash} (block ${receipt.blockNumber}) carries the vault's InvoiceSettled event for it: the RPC answered from nodes that disagree (one behind, or a load balancer)`);
+  }
   const vault = settlement
-    ? checkVault(chain, id, settlement, settledEventsIn(chain, receipt).find((e) => e.invoiceId === id), { settled: receipt.status === 'success', amount: BigInt(row.amount), payTo: row.pay_to, blockNumber: receipt.blockNumber, agent: mandate.payer })
+    ? checkVault(chain, id, settlement, evInReceipt, { settled: receipt.status === 'success', amount: BigInt(row.amount), payTo: row.pay_to, blockNumber: receipt.blockNumber, agent: mandate.payer })
     : undefined;
   // The chain is the judge, not the agent's ledger: every transfer to this payee must belong to exactly one paid invoice.
   const known = new Set(ledger.all().filter((r) => r.pay_to.toLowerCase() === row.pay_to.toLowerCase() && r.tx_hash && r.status !== 'refused').map((r) => r.tx_hash!.toLowerCase()));
@@ -135,7 +157,17 @@ async function answerFromVault(chain: ChainConfig, mandate: Mandate, invoiceId: 
   const withVault = { ...base, vault: vaultPart(check), ...(explorer ? { explorer } : {}) };
   const source = fundsSource(chain, mandate.payer);
   const transfer = receipt && ev ? transfersIn(chain, receipt).filter((t) => t.from === source && t.to === ev.payTo && t.value === ev.amount) : [];
-  if (!ev || !receipt || receipt.status !== 'success' || transfer.length !== 1 || !check.agrees) {
+  if (!ev || !receipt) {
+    // The vault says settled (a node that has the block), but its event or that event's transaction is not found: a
+    // node whose logs or receipts lag answered those. The vault emits the event in the call that records the
+    // settlement, so this is a disagreement between nodes, not a proof that the evidence does not add up.
+    return {
+      ...withVault, state: 'cannot_verify_now', error: !ev ? 'no InvoiceSettled event found for a settlement the vault reports' : 'the settling transaction was not found',
+      answer: `The vault says invoice ${invoiceId} is settled (block ${s.blockNumber}), but ${!ev ? 'this RPC returns no InvoiceSettled event for it' : `this RPC returns no receipt for its transaction ${ev.txHash}`}: its nodes disagree (logs or receipts behind). Nothing is concluded.`,
+      next: `${DO_NOT_PAY} Ask again later, or use another RPC.`,
+    };
+  }
+  if (receipt.status !== 'success' || transfer.length !== 1 || !check.agrees) {
     return { ...withVault, state: 'mismatch', answer: `The vault says invoice ${invoiceId} is settled (block ${s.blockNumber}), but its evidence does not add up: ${[...check.problems, !receipt ? 'the settling transaction was not found' : '', receipt && transfer.length !== 1 ? `${transfer.length} matching Transfer logs in it` : ''].filter(Boolean).join('; ')}.`, next: `${DO_NOT_PAY} The operator inspects the vault and the transaction first.` };
   }
   const fin = await judgeFinality(chain, receipt);
@@ -248,7 +280,7 @@ export async function inquireInvoice(chain: ChainConfig, mandate: Mandate, ledge
         ...base,
         state: 'cannot_verify_now',
         error: msg.slice(0, 300),
-        answer: `Could not read the chain right now, so this cannot be verified. The ledger's last known state is "${row.status}"${row.tx_hash ? ` with transaction ${row.tx_hash}` : ' (nothing was signed)'}.`,
+        answer: `${e instanceof InconsistentChainReadError ? 'The chain\'s answers disagree right now (one node behind the other)' : 'Could not read the chain right now'}, so this cannot be verified. The ledger's last known state is "${row.status}"${row.tx_hash ? ` with transaction ${row.tx_hash}` : ' (nothing was signed)'}.`,
         next: row.tx_hash
           ? `${DO_NOT_PAY} First check the original transaction ${explorer ?? row.tx_hash} in an explorer or ask again once the RPC answers; only the original transaction can settle this invoice.`
           : 'Ask again once the RPC answers. Nothing was signed for this invoice.',
