@@ -16,6 +16,8 @@ import { freePort } from './fixtures/free-port.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CHILD = join('test', 'fixtures', 'anvil-cache-child.ts');
+/** The default root, written out independently of the code: <tmpdir>/agentfi-anvil, per user on POSIX. */
+const DEFAULT_ROOT = join(tmpdir(), typeof process.getuid === 'function' ? `agentfi-anvil-${process.getuid()}` : 'agentfi-anvil');
 const states = (dir: string) => (existsSync(dir) ? readdirSync(dir).filter((f) => f.startsWith('anvil-state-')) : []);
 const alive = (pid: number) => {
   try {
@@ -53,10 +55,10 @@ function child(mode: string, env: NodeJS.ProcessEnv, port: number, holdMs = 0) {
 }
 
 describe('anvilCacheArgs: by default a fresh folder per anvil; AGENTFI_ANVIL_CACHE and explicit arguments are respected', () => {
-  it('unset: a distinct --cache-path folder per anvil under <tmpdir>/agentfi-anvil, with the marker; removeAnvilCaches removes only those', () => {
+  it('unset: a distinct --cache-path folder per anvil under <tmpdir>/agentfi-anvil (POSIX: agentfi-anvil-<uid>), with the marker; removeAnvilCaches removes only those', () => {
     const env = {};
     const root = anvilCacheRoot(env);
-    assert.equal(root, join(tmpdir(), 'agentfi-anvil'));
+    assert.equal(root, DEFAULT_ROOT);
     const a = anvilCacheArgs(env);
     const b = anvilCacheArgs(env);
     assert.equal(a[0], '--cache-path');
@@ -81,7 +83,7 @@ describe('anvilCacheArgs: by default a fresh folder per anvil; AGENTFI_ANVIL_CAC
     const root = mkdtempSync(join(tmpdir(), 'anvil-cache-'));
     const a = anvilCacheArgs({ AGENTFI_ANVIL_CACHE: root });
     assert.equal(dirname(a[1]!), root);
-    assert.equal(dirname(anvilCacheArgs({ AGENTFI_ANVIL_CACHE: '  ' })[1]!), join(tmpdir(), 'agentfi-anvil'));
+    assert.equal(dirname(anvilCacheArgs({ AGENTFI_ANVIL_CACHE: '  ' })[1]!), DEFAULT_ROOT);
     assert.deepEqual(removeAnvilCaches(), []);
     assert.deepEqual(readdirSync(root), [], "own folders removed; the root (the task's) stays");
     rmSync(root, { recursive: true });
