@@ -42,6 +42,12 @@ export interface ChainConfig {
   explorerUrl?: string;
   /** First block the operator's Transfer counts read (default 0). */
   logsFromBlock?: bigint;
+  /**
+   * How long transfersFrom waits, in ms, before it asks the head block by its hash a second time (default
+   * HEAD_RETRY_DELAY_MS; 0: no wait; capped at HEAD_RETRY_DELAY_MAX_MS). Only after a refusal: an answer is never
+   * delayed.
+   */
+  headRetryDelayMs?: number;
   /** Most one payment transaction may cost in gas, wei (gas limit × maxFeePerGas). Required off 31337. */
   maxGasCostWei?: bigint;
   /**
@@ -342,7 +348,7 @@ export function blockPages(from: bigint, to: bigint, size: bigint = LOG_PAGE_BLO
 /** A log scan that could not read every page: nothing may be concluded from the pages it did read. */
 export class IncompleteLogScanError extends Error {
   constructor(readonly what: string, readonly from: bigint, readonly to: bigint, readonly failedPage: [bigint, bigint], readonly pagesRead: number, readonly pagesTotal: number, cause: unknown) {
-    const why = (cause instanceof Error ? cause.message : String(cause)).split('\n')[0]!.slice(0, 200);
+    const why = (cause instanceof Error ? cause.message : String(cause)).split('\n')[0]!.slice(0, 320);
     super(`verification INCOMPLETE: ${what} over blocks ${from}–${to} could not be read (page ${failedPage[0]}–${failedPage[1]} failed after ${pagesRead} of ${pagesTotal} pages: ${why}); a partial count proves nothing, so nothing is verified. Run it again.`, { cause });
     this.name = 'IncompleteLogScanError';
   }
@@ -370,6 +376,18 @@ export async function scanPages<T>(what: string, from: bigint, to: bigint, read:
   return out;
 }
 
+/** Default wait between the two queries of the head block by hash: about the block time of a fast chain. */
+export const HEAD_RETRY_DELAY_MS = 500;
+/** The most transfersFrom waits between them, whatever the config says: a count never stalls on it. */
+export const HEAD_RETRY_DELAY_MAX_MS = 5_000;
+
+/** The wait between the two queries by hash for this config: the default when unset or not a number, within 0..max. */
+export function headRetryDelay(cfg: Pick<ChainConfig, 'headRetryDelayMs'>): number {
+  const v = cfg.headRetryDelayMs;
+  if (v === undefined || !Number.isFinite(v)) return HEAD_RETRY_DELAY_MS;
+  return Math.min(Math.max(0, Math.floor(v)), HEAD_RETRY_DELAY_MAX_MS);
+}
+
 /**
  * Every token Transfer from `from` (optionally to `to`) since `cfg.logsFromBlock` (block 0 by
  * default; on a public chain, a block before the payer's first payment) up to the head: the operator's
@@ -382,8 +400,10 @@ export async function scanPages<T>(what: string, from: bigint, to: bigint, read:
  * is verified). Limit: if the pages come from a node that is behind and this last read from one that is not, a
  * transfer between the two heights (and not in the head block) is still missed; only a per-client consistent RPC (or
  * a second one) closes that.
+ *
+ * `o.sleep` replaces the wait between the two queries by hash (tests: no real sleep).
  */
-export async function transfersFrom(cfg: ChainConfig, from: string, to?: string): Promise<TransferLog[]> {
+export async function transfersFrom(cfg: ChainConfig, from: string, to?: string, o: { sleep?: (ms: number) => Promise<void> } = {}): Promise<TransferLog[]> {
   const client = publicClientFor(cfg);
   const what = `the Transfer logs from ${from}${to ? ` to ${to}` : ''}`;
   const head = await client.getBlock({ blockTag: 'latest' });
@@ -398,9 +418,13 @@ export async function transfersFrom(cfg: ChainConfig, from: string, to?: string)
     // handler crashed"). A non-standard node that answers [] for an unknown hash agrees with pages that are just as
     // short, and a duplicate in the head block stays hidden (review F1R P-E.2). Asked twice: behind a load balancer the
     // first try may reach a backend that has not seen the head block yet (P-E.4); a refusal never counts as zero logs.
+    // Between the two tries a short, bounded wait gives that backend time to catch up (review F2RF Q-2).
+    const delay = headRetryDelay(cfg);
+    const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     let atHead: typeof logs | undefined;
     let refused: unknown;
     for (let attempt = 0; attempt < 2 && atHead === undefined; attempt++) {
+      if (attempt > 0 && delay > 0) await sleep(delay);
       try {
         atHead = await client.getContractEvents({ ...filter, blockHash: head.hash });
       } catch (e) {
@@ -411,7 +435,7 @@ export async function transfersFrom(cfg: ChainConfig, from: string, to?: string)
       // viem names a -32000 "Missing or invalid parameters", which reads as "no EIP-234": give the node's own words.
       const said = (refused as { details?: unknown })?.details;
       const detail = typeof said === 'string' && said ? said : refused instanceof Error ? (refused.message.split('\n')[0] ?? '') : String(refused);
-      throw new IncompleteLogScanError(what, start, end, [end, end], pages, pages + 1, new Error(`the head block ${end} asked by its hash was refused twice: "${detail.slice(0, 80)}" (the node may not have that block yet, or not serve eth_getLogs by blockHash)`));
+      throw new IncompleteLogScanError(what, start, end, [end, end], pages, pages + 1, new Error(`the head block ${end} asked by its hash was refused twice: "${detail.slice(0, 80)}" (${delay} ms apart; head ${head.hash}; the node may not have that block yet, or not serve eth_getLogs by blockHash)`));
     }
     const fromPages = logs.filter((l) => l.blockNumber === end).map(id).sort().join(',');
     const fromHead = atHead.map(id).sort().join(',');

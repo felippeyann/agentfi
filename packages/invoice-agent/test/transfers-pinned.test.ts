@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { createPublicClient, createWalletClient, getAddress, http, type Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { IncompleteLogScanError, makeChain, transfersFrom, type ChainConfig } from '../src/chain.js';
+import { HEAD_RETRY_DELAY_MAX_MS, HEAD_RETRY_DELAY_MS, headRetryDelay, IncompleteLogScanError, makeChain, transfersFrom, type ChainConfig } from '../src/chain.js';
 import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from '../src/generated/local-test-usd8.js';
 import { inquireInvoice } from '../src/inquiry.js';
 import { Ledger } from '../src/ledger.js';
@@ -48,9 +48,14 @@ let proxyUrl = '';
  * it does not know) | 'flaky': the same, only for the next `crashes` queries by hash | 'empty': like 'logs', but a
  * non-standard node that answers [] for a hash it does not know | 'reindex': every log's logIndex shifted by one
  * | 'norange': range queries answered from block 0 (a node that ignores fromBlock).
+ * Review F2RF: 'swapid': range queries return the head block's logs with another transactionHash (same number of logs:
+ * a node on a fork of the head with a different transfer) | 'behind': a query by hash answers -32000 until `caughtUp`
+ * (a backend that sees the head block only some time later; the test's sleep sets it, no counter).
  */
-let mode: 'honest' | 'logs' | 'ranges' | 'crash' | 'flaky' | 'empty' | 'reindex' | 'norange' = 'honest';
+let mode: 'honest' | 'logs' | 'ranges' | 'crash' | 'flaky' | 'empty' | 'reindex' | 'norange' | 'swapid' | 'behind' = 'honest';
 let crashes = 0;
+let caughtUp = false;
+const OTHER_TX = ('0x' + 'ab'.repeat(32)) as Hex;
 let lagHead = 0n;
 const raw = async (method: string, params: unknown[] = []) => {
   const j = (await (await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result?: unknown; error?: { message: string } };
@@ -75,7 +80,12 @@ async function laggingLogs(f: Record<string, string>): Promise<unknown> {
 async function answer(m: Msg): Promise<object> {
   try {
     const f = m.method === 'eth_getLogs' ? m.params![0]! : undefined;
-    if (f?.blockHash && (mode === 'crash' || (mode === 'flaky' && crashes-- > 0))) throw new Error('method handler crashed');
+    if (f?.blockHash && (mode === 'crash' || (mode === 'flaky' && crashes-- > 0) || (mode === 'behind' && !caughtUp))) throw new Error('method handler crashed');
+    if (f && mode === 'swapid' && !f.blockHash) {
+      const head = BigInt((await raw('eth_blockNumber')) as string);
+      const logs = (await raw('eth_getLogs', [f])) as Array<{ blockNumber: string; transactionHash: string }>;
+      return { jsonrpc: '2.0', id: m.id, result: logs.map((l) => (BigInt(l.blockNumber) === head ? { ...l, transactionHash: OTHER_TX } : l)) };
+    }
     if (f && mode === 'reindex') {
       const logs = (await raw('eth_getLogs', [f])) as Array<{ logIndex: string }>;
       return { jsonrpc: '2.0', id: m.id, result: logs.map((l) => ({ ...l, logIndex: '0x' + (Number(BigInt(l.logIndex)) + 1).toString(16) })) };
@@ -120,7 +130,7 @@ describe('transfersFrom: the count ends at one head block, pinned by hash', () =
     await wait(await wallet.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'mint', args: [PAYER, 10_000_000n] }));
     const start = await pub.getBlockNumber();
     const direct: ChainConfig = { rpcUrl: ANVIL, chainId: CHAIN_ID, token, logsFromBlock: start };
-    const viaProxy: ChainConfig = { ...direct, rpcUrl: proxyUrl };
+    const viaProxy: ChainConfig = { ...direct, rpcUrl: proxyUrl, headRetryDelayMs: 0 }; // no real wait in the test (review F2RF Q-2)
     const mandate: Mandate = { chainId: CHAIN_ID, token, payer: PAYER, vendor: { id: 'acme', name: 'Acme', address: VENDOR }, maxPerInvoice: '5', maxPerDay: '5', expiresAt: null, approvedBy: 'test', approvedAt: new Date().toISOString() };
     const ledgerPath = join(mkdtempSync(join(tmpdir(), 'invoice-agent-f1-pin-')), 'ledger.sqlite');
     const ledger = new Ledger(ledgerPath);
@@ -186,10 +196,22 @@ describe('transfersFrom: the count ends at one head block, pinned by hash', () =
     const flaky = await ask('the query by hash refused once, then answered, duplicate in the head block');
     assert.equal(flaky.count, '2');
     assert.equal(flaky.a.state, 'mismatch', flaky.a.answer);
-    // A non-standard node that answers [] for a hash it does not know hides the duplicate: the guarantee rests on the
-    // node refusing (Aevum does). Documented limit, recorded, not asserted as safe.
+    // Review F2RF Q-3 (mutant X1): the pages and the query by hash return the SAME NUMBER of logs for the head block,
+    // with different ids (a node on a fork of the head with another transfer). Only the id comparison sees it:
+    // INCOMPLETE / cannot_verify_now (a disagreement between reads is a retry, never a mismatch nor a count).
+    mode = 'swapid';
+    const swapped = await ask('the pages return the head block\'s log under another transaction hash (same count), duplicate in the head block');
+    assert.equal(swapped.count, 'INCOMPLETE');
+    assert.equal(swapped.a.state, 'cannot_verify_now', swapped.a.answer);
+    assert.match(swapped.a.error ?? '', /disagree \(1 vs 1 logs\)/);
+    // Review F2RF Q-4: a non-standard node that answers [] for a hash it does not know hides the duplicate: the pages
+    // (cut at the node's head) and the empty answer agree. The guarantee rests on the node refusing (Aevum does). This is
+    // the DOCUMENTED LIMIT (chain.ts, PR 2), asserted as it behaves today so that any change shows up here: one transfer
+    // counted, the invoice paid_verified although a duplicate exists. Not a safety claim.
     mode = 'empty';
-    await ask('every eth_getLogs from a node behind that answers [] for an unknown hash, duplicate in the head block (documented limit)');
+    const empty = await ask('every eth_getLogs from a node behind that answers [] for an unknown hash, duplicate in the head block (documented limit)');
+    assert.equal(empty.count, '1', 'documented limit changed: a node answering [] for an unknown hash no longer hides the duplicate');
+    assert.equal(empty.a.state, 'paid_verified', `documented limit changed: ${empty.a.answer}`);
 
     // The duplicate is now BELOW the head block.
     await raw('anvil_mine', ['0x5']);
@@ -218,7 +240,7 @@ describe('transfersFrom: the count ends at one head block, pinned by hash', () =
     const start = BigInt((await raw('eth_blockNumber')) as string) + 1n;
     await wait(await wallet.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'transfer', args: [VENDOR, 1_000_000n] }));
     await raw('anvil_mine', ['0x3']);
-    const viaProxy: ChainConfig = { rpcUrl: proxyUrl, chainId: CHAIN_ID, token, logsFromBlock: start };
+    const viaProxy: ChainConfig = { rpcUrl: proxyUrl, chainId: CHAIN_ID, token, logsFromBlock: start, headRetryDelayMs: 0 };
     const count = async (name: string) => {
       let c: string;
       try {
@@ -234,5 +256,67 @@ describe('transfersFrom: the count ends at one head block, pinned by hash', () =
     mode = 'norange';
     assert.match(await count('a node that ignores fromBlock'), /^INCOMPLETE.*outside the window/);
     mode = 'honest';
+  });
+
+  // Review F2RF Q-2: the second query by hash comes after a short, bounded wait (injected here: no real sleep). The
+  // proxy's backend sees the head block only once the wait has happened (`caughtUp`, set by the injected sleep), so
+  // the answer is reached because of the wait, not because of a counter.
+  it('the second query by hash waits a short, bounded, configurable delay, and only after a refusal', async () => {
+    assert.equal(headRetryDelay({}), HEAD_RETRY_DELAY_MS);
+    assert.equal(headRetryDelay({ headRetryDelayMs: Number.NaN }), HEAD_RETRY_DELAY_MS);
+    assert.equal(headRetryDelay({ headRetryDelayMs: -5 }), 0);
+    assert.equal(headRetryDelay({ headRetryDelayMs: 60_000 }), HEAD_RETRY_DELAY_MAX_MS);
+    assert.ok(HEAD_RETRY_DELAY_MS > 0 && HEAD_RETRY_DELAY_MS <= HEAD_RETRY_DELAY_MAX_MS && HEAD_RETRY_DELAY_MAX_MS <= 5_000);
+
+    const chainDef = makeChain({ rpcUrl: ANVIL, chainId: CHAIN_ID, token: '0x0000000000000000000000000000000000000000' });
+    const pub = createPublicClient({ chain: chainDef, transport: http(ANVIL) });
+    const wallet = createWalletClient({ account: privateKeyToAccount(PAYER_KEY), chain: chainDef, transport: http(ANVIL) });
+    const wait = async (hash: Hex) => pub.waitForTransactionReceipt({ hash });
+    const token = getAddress((await wait(await wallet.deployContract({ abi: LOCAL_TEST_USD8_ABI, bytecode: LOCAL_TEST_USD8_BYTECODE }))).contractAddress!);
+    await wait(await wallet.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'mint', args: [PAYER, 10_000_000n] }));
+    const start = BigInt((await raw('eth_blockNumber')) as string) + 1n;
+    await wait(await wallet.writeContract({ address: token, abi: LOCAL_TEST_USD8_ABI, functionName: 'transfer', args: [VENDOR, 1_000_000n] })); // in the head block
+    const base: ChainConfig = { rpcUrl: proxyUrl, chainId: CHAIN_ID, token, logsFromBlock: start };
+    const run = async (cfg: ChainConfig) => {
+      const slept: number[] = [];
+      const sleep = async (ms: number) => {
+        slept.push(ms);
+        caughtUp = true;
+      };
+      caughtUp = false;
+      let c: string;
+      try {
+        c = String((await transfersFrom(cfg, PAYER, VENDOR, { sleep })).length);
+      } catch (e) {
+        c = e instanceof IncompleteLogScanError ? `INCOMPLETE ${e.message}` : `error ${(e as Error).message}`;
+      }
+      return { c, slept };
+    };
+    try {
+      // An answer is never delayed.
+      mode = 'honest';
+      assert.deepEqual(await run(base), { c: '1', slept: [] });
+      // Refused, one wait of the default delay, then answered: the count is complete.
+      mode = 'behind';
+      assert.deepEqual(await run(base), { c: '1', slept: [HEAD_RETRY_DELAY_MS] });
+      // The configured delay, capped.
+      assert.deepEqual(await run({ ...base, headRetryDelayMs: 250 }), { c: '1', slept: [250] });
+      assert.deepEqual(await run({ ...base, headRetryDelayMs: 60_000 }), { c: '1', slept: [HEAD_RETRY_DELAY_MAX_MS] });
+      // Delay 0: no wait, so the backend has not caught up: INCOMPLETE (a refusal never counts as zero logs).
+      const noWait = await run({ ...base, headRetryDelayMs: 0 });
+      assert.deepEqual(noWait.slept, []);
+      assert.match(noWait.c, /^INCOMPLETE .*refused twice: "method handler crashed" \(0 ms apart; head 0x[0-9a-f]{64};/);
+      // Refused for good: exactly one wait (between the two tries, none after the second), then INCOMPLETE naming the
+      // head block's hash.
+      mode = 'crash';
+      const headHash = ((await raw('eth_getBlockByNumber', ['latest', false])) as { hash: string }).hash;
+      const refused = await run({ ...base, headRetryDelayMs: 250 });
+      assert.deepEqual(refused.slept, [250]);
+      assert.match(refused.c, /^INCOMPLETE .*refused twice: "method handler crashed" \(250 ms apart; head 0x[0-9a-f]{64};/);
+      assert.ok(refused.c.includes(headHash), refused.c); // the head block's hash is back in the message (Q-2)
+    } finally {
+      mode = 'honest';
+      caughtUp = false;
+    }
   });
 });
