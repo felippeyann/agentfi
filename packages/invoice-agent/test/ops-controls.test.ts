@@ -21,7 +21,7 @@ import { balanceOf, makeChain, type ChainConfig } from '../src/chain.js';
 import { INVOICE_MANDATE_ABI, INVOICE_MANDATE_BYTECODE } from '../src/generated/invoice-mandate.js';
 import { LOCAL_TEST_USD8_ABI, LOCAL_TEST_USD8_BYTECODE } from '../src/generated/local-test-usd8.js';
 import { Ledger } from '../src/ledger.js';
-import { foundryBin, anvilCacheArgs } from '../src/local-tools.js';
+import { foundryBin, spawnAnvil } from '../src/local-tools.js';
 import type { Mandate } from '../src/mandate.js';
 import { describeVault, planOperatorAction, parseAmount, printable, shellQuote, ZERO } from '../src/operator.js';
 import { InvoicePayer } from '../src/payer.js';
@@ -205,7 +205,7 @@ async function runCast(text: string): Promise<void> {
 before(async () => {
   const port = await freePort();
   RPC = `http://127.0.0.1:${port}`;
-  anvil = spawn(foundry('anvil'), ['--port', String(port), '--chain-id', String(CHAIN_ID), '--silent', ...anvilCacheArgs()], { stdio: 'ignore' });
+  anvil = spawnAnvil(['--port', String(port), '--chain-id', String(CHAIN_ID), '--silent'], { bin: foundry('anvil') });
   for (let i = 0; i < 100; i++) {
     if (await rpc('eth_chainId').catch(() => undefined)) return;
     await new Promise((r) => setTimeout(r, 100));

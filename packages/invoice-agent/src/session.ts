@@ -64,7 +64,7 @@ import { Ledger } from './ledger.js';
 import { saveMandate } from './mandate.js';
 import { DEFAULT_AEVUM_GAS_CEILING, preflight } from './preflight.js';
 import { settledEventsSince, settlementOf, vendorKey } from './vault.js';
-import { foundryBin, portInUse, anvilCacheArgs } from './local-tools.js';
+import { portInUse, spawnAnvil } from './local-tools.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -165,7 +165,7 @@ async function main(): Promise<number> {
     // The rehearsal needs its OWN fresh chain: refuse a port where something already answers.
     // (Any listener counts, not only a JSON-RPC node: the same check as the demos, src/local-tools.ts.)
     if (await portInUse(ANVIL_PORT)) stop(`port ${ANVIL_PORT} already answers: the rehearsal needs its own fresh Anvil (--anvil-port N)`);
-    const anvil = spawn(foundryBin('anvil'), ['--port', String(ANVIL_PORT), '--chain-id', '31337', '--block-time', '1', '--base-fee', '7', '--silent', ...anvilCacheArgs()], { stdio: 'ignore' });
+    const anvil = spawnAnvil(['--port', String(ANVIL_PORT), '--chain-id', '31337', '--block-time', '1', '--base-fee', '7', '--silent']);
     children.push(anvil);
     const chain = makeChain({ rpcUrl, chainId, token: '0x0000000000000000000000000000000000000000' });
     rehearsalClient = createPublicClient({ chain, transport: http(rpcUrl) });

@@ -158,7 +158,7 @@ describeFork('§5-7 on an Anvil fork of Ethereum mainnet — what the proven cal
   beforeAll(async () => {
     const args = ['--port', String(PORT), '--chain-id', '1', '--silent', '--fork-url', FORK_URL];
     if (FORK_BLOCK) args.push('--fork-block-number', FORK_BLOCK);
-    const cache = anvilCache();
+    const cache = anvilCache(process.env, args);
     args.push(...cache.args);
     anvil = spawn(anvilBin(), args, { stdio: 'ignore' });
     removeCacheOnExit(anvil, cache.dir);

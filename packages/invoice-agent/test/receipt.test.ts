@@ -24,7 +24,7 @@ import { vendorKey } from '../src/vault.js';
 import { buildReceipt, checkReceipt, settlementId, type ExpectedInvoice, type Receipt } from '../verify/receipt.js';
 import { rpcClient, verifyInvoice, type Rpc } from '../verify/verify.js';
 import { freePort } from './fixtures/free-port.js';
-import { foundryBin, anvilCacheArgs } from '../src/local-tools.js';
+import { spawnAnvil } from '../src/local-tools.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = await freePort();
@@ -40,7 +40,7 @@ const raw = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(RPC, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
 
 before(async () => {
-  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', '31337', '--silent', ...anvilCacheArgs()], { stdio: 'ignore' });
+  anvil = spawnAnvil(['--port', String(PORT), '--chain-id', '31337', '--silent']);
   for (let i = 0; i < 100; i++) {
     if (await raw('eth_chainId').catch(() => undefined)) return;
     await new Promise((r) => setTimeout(r, 100));

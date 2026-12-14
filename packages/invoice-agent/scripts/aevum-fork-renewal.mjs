@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPublicClient, createTestClient, createWalletClient, decodeErrorResult, defineChain, encodeFunctionData, getAddress, http, parseAbi, stringToHex } from 'viem';
 import { INVOICE_MANDATE_ABI } from '../src/generated/invoice-mandate.ts';
-import { anvilCacheArgs } from '../src/local-tools.ts';
+import { spawnAnvil } from '../src/local-tools.ts';
 
 const argv = process.argv.slice(2);
 const opt = (n, d) => (argv.includes(`--${n}`) ? argv[argv.indexOf(`--${n}`) + 1] : d);
@@ -35,7 +35,7 @@ const ERC20 = parseAbi(['function transfer(address,uint256) returns (bool)', 'fu
 
 const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
 const home = join(homedir(), '.foundry', 'bin', exe);
-const anvil = spawn(existsSync(home) ? home : exe, ['--fork-url', UPSTREAM, '--port', String(PORT), '--silent', ...anvilCacheArgs()], { stdio: 'ignore' });
+const anvil = spawnAnvil(['--fork-url', UPSTREAM, '--port', String(PORT), '--silent'], { bin: existsSync(home) ? home : exe });
 const stop = () => anvil.exitCode === null && anvil.kill();
 process.on('exit', stop);
 

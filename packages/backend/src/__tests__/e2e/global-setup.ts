@@ -120,7 +120,7 @@ export async function startAnvil(opts: StartAnvilOptions): Promise<ChildProcess>
     if (opts.forkBlockNumber) args.push('--fork-block-number', opts.forkBlockNumber);
   }
   if (opts.network) args.push('--network', opts.network);
-  const cache = anvilCache();
+  const cache = anvilCache(process.env, args);
   args.push(...cache.args);
 
   const child = spawn(ANVIL_BIN, args, { stdio: 'ignore', detached: false });

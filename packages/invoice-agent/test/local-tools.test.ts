@@ -4,13 +4,13 @@
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
-import { anvilCacheArgs, assertPortsFree, foundryBin, portInUse, removeAnvilCaches } from '../src/local-tools.js';
+import { assertPortsFree, foundryBin, portInUse } from '../src/local-tools.js';
 import { freePort } from './fixtures/free-port.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -93,42 +93,5 @@ describe('foundryBin: ANVIL_PATH / FORGE_PATH / CAST_PATH, then PATH, then ~/.fo
     // With nothing on PATH the answer is ~/.foundry/bin's binary if it exists, else the bare name (never a PATH entry).
     const none = foundryBin('cast', { PATH: empty });
     assert.ok(none === exe('cast') || none.endsWith(join('.foundry', 'bin', exe('cast'))), none);
-  });
-});
-
-describe('anvilCacheArgs: with AGENTFI_ANVIL_CACHE, each anvil keeps its states in its own folder of the task, removed on exit', () => {
-  it('unset (or blank): no extra argument, anvil keeps its default', () => {
-    assert.deepEqual(anvilCacheArgs({}), []);
-    assert.deepEqual(anvilCacheArgs({ AGENTFI_ANVIL_CACHE: '  ' }), []);
-  });
-
-  it('set: a distinct --cache-path folder under it per anvil, all removed by removeAnvilCaches', () => {
-    const root = mkdtempSync(join(tmpdir(), 'anvil-cache-'));
-    const a = anvilCacheArgs({ AGENTFI_ANVIL_CACHE: root });
-    const b = anvilCacheArgs({ AGENTFI_ANVIL_CACHE: root });
-    assert.equal(a[0], '--cache-path');
-    assert.equal(dirname(a[1]!), root);
-    assert.notEqual(a[1], b[1]);
-    writeFileSync(join(a[1]!, '0xstate.json'), '{}'); // what anvil persists there
-    assert.equal(readdirSync(root).length, 2);
-    assert.deepEqual(removeAnvilCaches(), []);
-    assert.equal(readdirSync(root).length, 0, 'own folders removed; the root (the task\'s) stays');
-    assert.ok(existsSync(root));
-  });
-
-  it('the folders a process created are removed when it exits', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'anvil-cache-exit-'));
-    const mod = pathToFileURL(join(PKG, 'src', 'local-tools.ts')).href;
-    const code = `import { anvilCacheArgs } from ${JSON.stringify(mod)}; const [, d] = anvilCacheArgs(); (await import('node:fs')).writeFileSync(d + '/s.json', '{}'); console.log(d);`;
-    const r = await new Promise<{ code: number | null; out: string }>((resolve) => {
-      const c = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], { cwd: PKG, env: { ...process.env, AGENTFI_ANVIL_CACHE: root }, stdio: ['ignore', 'pipe', 'pipe'] });
-      let out = '';
-      c.stdout!.on('data', (d) => (out += d));
-      c.stderr!.on('data', (d) => (out += d));
-      c.on('exit', (code) => resolve({ code, out }));
-    });
-    assert.equal(r.code, 0, r.out);
-    assert.ok(r.out.trim().startsWith(root), r.out);
-    assert.deepEqual(readdirSync(root), [], 'nothing left behind after exit');
   });
 });

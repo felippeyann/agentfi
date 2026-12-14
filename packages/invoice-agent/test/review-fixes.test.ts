@@ -21,7 +21,7 @@ import { acquireInstanceLock, Ledger } from '../src/ledger.js';
 import type { Mandate } from '../src/mandate.js';
 import { FailPointError, InvoicePayer, type FailPoint } from '../src/payer.js';
 import { freePort } from './fixtures/free-port.js';
-import { foundryBin, anvilCacheArgs } from '../src/local-tools.js';
+import { spawnAnvil } from '../src/local-tools.js';
 
 const PORT = await freePort();
 const ANVIL = `http://127.0.0.1:${PORT}`;
@@ -38,7 +38,7 @@ let proxyUrl = '';
 const failing = new Set<string>();
 
 before(async () => {
-  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent', ...anvilCacheArgs()], { stdio: 'ignore' });
+  anvil = spawnAnvil(['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent']);
   for (let i = 0; i < 100; i++) {
     const ok = await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' }).then(() => true, () => false);
     if (ok) break;

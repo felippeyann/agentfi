@@ -22,7 +22,7 @@ import { Ledger } from '../src/ledger.js';
 import { saveMandate, type Mandate } from '../src/mandate.js';
 import { InvoicePayer } from '../src/payer.js';
 import { freePort } from './fixtures/free-port.js';
-import { foundryBin, anvilCacheArgs } from '../src/local-tools.js';
+import { spawnAnvil } from '../src/local-tools.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = await freePort();
@@ -48,7 +48,7 @@ let pendingHash = '';
 const fingerprint = () => createHash('sha256').update(JSON.stringify({ rows: new Ledger(ledgerPath).all(), events: new Ledger(ledgerPath).events() })).digest('hex');
 
 before(async () => {
-  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent', ...anvilCacheArgs()], { stdio: 'ignore' });
+  anvil = spawnAnvil(['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent']);
   for (let i = 0; i < 100; i++) {
     if (await raw('eth_chainId').then(() => true, () => false)) break;
     await new Promise((r) => setTimeout(r, 100));

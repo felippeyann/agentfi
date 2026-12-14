@@ -25,7 +25,7 @@ import { FailPointError, InvoicePayer, type FailPoint, type Outcome } from '../s
 import { preflight } from '../src/preflight.js';
 import { assertVaultMatches, settlementOf, vendorKey } from '../src/vault.js';
 import { freePort } from './fixtures/free-port.js';
-import { foundryBin, anvilCacheArgs } from '../src/local-tools.js';
+import { spawnAnvil } from '../src/local-tools.js';
 
 const PORT = await freePort();
 const RPC = `http://127.0.0.1:${PORT}`;
@@ -42,7 +42,7 @@ const rpc = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(RPC, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
 
 before(async () => {
-  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent', ...anvilCacheArgs()], { stdio: 'ignore' });
+  anvil = spawnAnvil(['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--silent']);
   for (let i = 0; i < 100; i++) {
     if (await rpc('eth_chainId').catch(() => undefined)) return;
     await new Promise((r) => setTimeout(r, 100));
