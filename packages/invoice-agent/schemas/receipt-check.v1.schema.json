@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/felippeyann/agentfi/packages/invoice-agent/schemas/receipt-check.v1.schema.json",
+  "title": "agentfi.receipt-check v1: the output of `npm run receipt:check -- --json`",
+  "description": "One JSON document on stdout. kind 'decision' (exit 0, 2, 3 or 4) answers 'can I mark MY invoice paid with this receipt?'; kind 'error' (exit 1) is a caller error and never a decision. Branch on `decision` (or exitCode), never on `answer` or `checks[].what`, which are text for people and may change. New optional fields may be added in version 1; a field removed or changed in meaning is a new version.",
+  "oneOf": [{ "$ref": "#/$defs/decision" }, { "$ref": "#/$defs/error" }],
+  "$defs": {
+    "decision": {
+      "type": "object",
+      "required": ["format", "version", "kind", "exitCode", "state", "decision", "conclusive", "answer", "rpc", "requestChecked", "checks", "warnings"],
+      "additionalProperties": false,
+      "properties": {
+        "format": { "const": "agentfi.receipt-check" },
+        "version": { "const": 1 },
+        "kind": { "const": "decision" },
+        "exitCode": { "enum": [0, 2, 3, 4], "description": "0 settle, 2 reject, 3 retry, 4 the signed request does not hold (only with --request)." },
+        "state": { "enum": ["settle", "divergent", "not_paid", "mismatch", "pending", "inconclusive", "invalid", "request_invalid", "request_mismatch"] },
+        "decision": { "enum": ["settle", "retry", "reject"], "description": "settle: mark the invoice paid, once per settlementId. retry: no evidence either way, keep the invoice open and check again (another RPC, later); never read it as not paid. reject: do not mark with this receipt; the invoice stays open." },
+        "conclusive": { "type": "boolean", "description": "false exactly when decision is retry." },
+        "answer": { "type": "string", "description": "Plain-language answer for a person. Not for branching." },
+        "rpc": { "type": "string", "description": "The RPC URL the chain was read through (the only source of chain evidence in this run)." },
+        "requestChecked": { "type": "boolean", "description": "true when run with --request (the vendor's signed request was required)." },
+        "checks": { "type": "array", "items": { "type": "object", "required": ["ok", "what"], "additionalProperties": false, "properties": { "ok": { "type": "boolean" }, "what": { "type": "string" } } } },
+        "warnings": { "type": "array", "items": { "enum": ["vendor_signer_not_checked"] }, "description": "vendor_signer_not_checked: the record names vendorSigner but --request was not given." },
+        "settlementId": { "type": "string", "pattern": "^eip155:[0-9]+:0x[0-9a-fA-F]{40}:0x[0-9a-fA-F]{64}$", "description": "Present exactly on settle: the key to mark the invoice paid once (UNIQUE in your books)." },
+        "proof": { "type": "object", "required": ["txHash", "blockNumber"], "additionalProperties": false, "properties": { "txHash": { "type": "string" }, "blockNumber": { "type": "integer" }, "blockHash": { "type": "string" }, "finalizedBlock": { "type": "integer" } } },
+        "uncertainty": { "enum": ["node_behind_or_receipt_invalid"] },
+        "evidence": { "enum": ["transaction", "block", "unavailable"] },
+        "field": { "type": "string", "description": "request_invalid / request_mismatch: the field that failed." },
+        "likelyCause": { "type": "string", "description": "A hint on a reject (e.g. units_mismatch); never changes the decision." },
+        "source": { "enum": ["receipt", "chain"], "description": "divergent: whether the difference is in the receipt or in the payment on chain." },
+        "differences": { "type": "array", "items": { "type": "object", "required": ["field", "expected"], "properties": { "field": { "type": "string" }, "expected": {}, "receipt": {}, "chain": {} } } }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["format", "version", "kind", "exitCode", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "format": { "const": "agentfi.receipt-check" },
+        "version": { "const": 1 },
+        "kind": { "const": "error" },
+        "exitCode": { "const": 1 },
+        "error": { "type": "object", "required": ["code", "message"], "additionalProperties": false, "properties": { "code": { "enum": ["usage", "unreadable_input", "crash"] }, "message": { "type": "string" } } }
+      }
+    }
+  }
+}
