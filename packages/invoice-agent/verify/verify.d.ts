@@ -23,6 +23,8 @@ export const DEFAULTS: { readonly rpcUrl: string; readonly chainId: number; read
 export const SELECTORS: { readonly settlementOf: string; readonly findSettlement: string; readonly mandate: string; readonly token: string; readonly operator: string; readonly payInvoice: string };
 export const TOPICS: { readonly invoiceSettled: string; readonly transfer: string };
 export function isAddress(a: unknown): boolean;
+/** undefined when the node's receipt of `txHash` is one complete, self-consistent answer about it; otherwise what is wrong. */
+export function receiptAnswerProblem(receipt: unknown, txHash: string): string | undefined;
 export function encodeStringArg(s: string): string;
 export function bytes32ToAscii(h: string): string;
 export function encodeStringAndBytes32(s: string, b32: string): string;

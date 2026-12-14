@@ -6,6 +6,8 @@
 // No dependencies: the few ABI encodings and decodings it needs are written out below (their selectors and topics
 // are checked against the contract's ABI by test/verify-page.test.ts).
 
+import { bloomMayContainAll, isBloom, logsFitBloom } from './bloom.js';
+
 export const DEFAULTS = Object.freeze({
   rpcUrl: 'https://rpc-test.qday.info',
   chainId: 44005,
@@ -53,6 +55,45 @@ const lower = (a) => String(a).toLowerCase();
 
 export function isAddress(a) {
   return typeof a === 'string' && /^0x[0-9a-fA-F]{40}$/.test(a);
+}
+
+const isHash = (h) => typeof h === 'string' && /^0x[0-9a-fA-F]{64}$/.test(h);
+const blockNo = (h) => {
+  try {
+    return Number(BigInt(h));
+  } catch {
+    return NaN;
+  }
+};
+/** An address as an indexed topic (left-padded to 32 bytes), for the bloom. */
+const addressTopic = (a) => '0x' + '0'.repeat(24) + strip(a).toLowerCase();
+
+/**
+ * Is the node's receipt of transaction T one complete, self-consistent answer about T? `undefined` if so, otherwise
+ * what is wrong. Nothing here proves a payment or its absence; it only decides whether the answer may be used as
+ * evidence at all:
+ *   - complete: block number, block hash, status 0x0/0x1, transactionHash, logsBloom, and logs that each carry an
+ *     address, topics and a log index;
+ *   - about T: its transactionHash is T (an RPC that answers with the receipt of another transaction says nothing
+ *     about T), and every log that names a transaction or a block names T and the receipt's block;
+ *   - whole: the logs' indexes are consecutive (a gap is a log left out), and every log's address and topics are in the
+ *     receipt's own bloom (an honest bloom has no false negatives).
+ * A faulty RPC that forges the logs AND the bloom consistently passes all of this: the check trusts complete answers.
+ */
+export function receiptAnswerProblem(txr, T) {
+  const logs = Array.isArray(txr.logs) ? txr.logs : undefined;
+  const complete = Number.isSafeInteger(blockNo(txr.blockNumber)) && isHash(txr.blockHash) && (txr.status === '0x1' || txr.status === '0x0')
+    && isHash(txr.transactionHash) && isBloom(txr.logsBloom) && logs !== undefined
+    && logs.every((l) => l && typeof l === 'object' && isAddress(l.address) && Array.isArray(l.topics) && l.topics.every(isHash) && Number.isSafeInteger(blockNo(l.logIndex)));
+  if (!complete) return 'incomplete (block, block hash, status, transaction hash, logs bloom or logs missing)';
+  if (lower(txr.transactionHash) !== lower(T)) return `about another transaction (${txr.transactionHash})`;
+  if (logs.some((l) => (l.transactionHash != null && lower(l.transactionHash) !== lower(T)) || (l.blockHash != null && lower(l.blockHash) !== lower(txr.blockHash)))) {
+    return 'not one answer (a log names another transaction or block)';
+  }
+  const idx = logs.map((l) => blockNo(l.logIndex)).sort((a, b) => a - b);
+  if (idx.some((n, i) => i > 0 && n !== idx[i - 1] + 1)) return 'missing logs (its log indexes have a gap)';
+  if (!logsFitBloom(txr.logsBloom, logs)) return 'not one answer (a log is missing from its own logs bloom)';
+  return undefined;
 }
 
 /** UTF-8 bytes of a string as hex. */
@@ -234,13 +275,31 @@ export async function verifyInvoice(o) {
       bad('the node returns no receipt for the settling transaction');
       return done('cannot_verify_now', `This node returns no receipt for the settling transaction ${ev.txHash}, whose event it just returned. Nothing is concluded.`, DO_NOT_PAY + ' Ask again later, or use another RPC.');
     }
+    // Counting the Transfer logs proves something only if the receipt is one complete answer about this transaction, and
+    // carries the event the node just returned from it. Otherwise (logs cut short, another transaction's receipt, a
+    // bloom that disagrees) the node's answers disagree: nothing is concluded, never a mismatch.
+    const unusable = receiptAnswerProblem(receipt, ev.txHash);
+    if (unusable) {
+      bad(`the node's receipt of the settling transaction is ${unusable}`);
+      return done('cannot_verify_now', `This node's receipt of the settling transaction ${ev.txHash} is ${unusable}. Nothing is concluded.`, DO_NOT_PAY + ' Ask again later, or use another RPC.');
+    }
     if (receipt.status !== '0x1') {
       bad('the settling transaction has no successful receipt');
       return done('mismatch', `The settling transaction ${ev.txHash} has no successful receipt on this node.`, DO_NOT_PAY);
     }
+    const carriesEvent = receipt.logs.some((l) => lower(l.address) === lower(o.vault) && lower(l.topics[0]) === TOPICS.invoiceSettled
+      && lower(l.topics[1]) === lower(out.settlement.invoiceKey) && Number(BigInt(l.logIndex)) === ev.logIndex);
+    if (!carriesEvent) {
+      bad('the receipt of the settling transaction does not carry the InvoiceSettled event the node returned for it');
+      return done('cannot_verify_now', `This node returned the InvoiceSettled event of ${o.invoiceId} from transaction ${ev.txHash} (log ${ev.logIndex}), but its receipt of that transaction does not carry it: the RPC's answers disagree. Nothing is concluded.`, DO_NOT_PAY + ' Ask again later, or use another RPC.');
+    }
     const transfers = receipt.logs.filter((l) => lower(l.address) === lower(out.mandate.token) && l.topics[0] === TOPICS.transfer
       && lower('0x' + strip(l.topics[1]).slice(24)) === lower(o.vault) && lower('0x' + strip(l.topics[2]).slice(24)) === lower(ev.payTo)
       && BigInt(l.data).toString() === ev.amountUnits);
+    if (transfers.length === 0 && bloomMayContainAll(receipt.logsBloom, [out.mandate.token, TOPICS.transfer, addressTopic(o.vault), addressTopic(ev.payTo)])) {
+      bad('the receipt\'s logs bloom says a token Transfer vault → payee may be in its logs, but its logs do not carry one');
+      return done('cannot_verify_now', `This node's receipt of the settling transaction ${ev.txHash} is not consistent: its logs bloom says a tUSD8 transfer from the vault to ${ev.payTo} may be in it, but its logs carry none. Nothing is concluded.`, DO_NOT_PAY + ' Ask again later, or use another RPC.');
+    }
     if (transfers.length !== 1) {
       bad(`${transfers.length} matching tUSD8 Transfer logs vault → payee in the transaction`);
       return done('mismatch', `The settling transaction carries ${transfers.length} matching tUSD8 transfers from the vault to ${ev.payTo}, expected exactly one.`, DO_NOT_PAY);
