@@ -38,6 +38,9 @@ packages/admin/out/
 npm-debug.log*
 logs/
 
+# A task's own temporaries, e.g. AGENTFI_ANVIL_CACHE=<worktree>/.tmp/anvil (anvil states)
+.tmp/
+
 # ============================================================
 # OS
 # ============================================================

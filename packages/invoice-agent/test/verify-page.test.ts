@@ -23,7 +23,7 @@ import { FailPointError, InvoicePayer } from '../src/payer.js';
 import { vendorKey } from '../src/vault.js';
 import { decodeRevert, encodePayInvoice, encodeStringAndBytes32, encodeStringArg, ERRORS, rpcClient, SELECTORS, simulateResend, TOPICS, vendorBytes32, verifyInvoice, type Rpc } from '../verify/verify.js';
 import { freePort } from './fixtures/free-port.js';
-import { foundryBin } from '../src/local-tools.js';
+import { spawnAnvil } from '../src/local-tools.js';
 
 // VERIFY_PAGE_ANVIL_PORT pins the port (e.g. to inspect the chain); otherwise one the OS reports free.
 const PORT = Number(process.env['VERIFY_PAGE_ANVIL_PORT'] ?? (await freePort()));
@@ -39,7 +39,7 @@ const raw = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(RPC, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
 
 before(async () => {
-  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', '31337', '--silent'], { stdio: 'ignore' });
+  anvil = spawnAnvil(['--port', String(PORT), '--chain-id', '31337', '--silent']);
   for (let i = 0; i < 100; i++) {
     if (await raw('eth_chainId').catch(() => undefined)) return;
     await new Promise((r) => setTimeout(r, 100));

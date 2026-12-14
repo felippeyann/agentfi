@@ -28,6 +28,7 @@ import {
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
+import { anvilCache, removeCacheOnExit } from '../helpers/anvil-cache.js';
 
 export const execAsync = promisify(exec);
 
@@ -119,8 +120,11 @@ export async function startAnvil(opts: StartAnvilOptions): Promise<ChildProcess>
     if (opts.forkBlockNumber) args.push('--fork-block-number', opts.forkBlockNumber);
   }
   if (opts.network) args.push('--network', opts.network);
+  const cache = anvilCache(process.env, args);
+  args.push(...cache.args);
 
   const child = spawn(ANVIL_BIN, args, { stdio: 'ignore', detached: false });
+  removeCacheOnExit(child, cache.dir);
   child.on('error', (err) => {
     console.error('[e2e] Anvil process error:', err.message);
   });

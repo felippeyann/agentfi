@@ -48,6 +48,7 @@ import { mainnet } from 'viem/chains';
 import { TransactionBuilder } from '../services/transaction/builder.service.js';
 import { getContracts } from '../config/contracts.js';
 import { proveMaxWithdrawalToSelf, resolveTrustedWithdrawTargets } from '../services/policy/max-withdrawal-proof.js';
+import { anvilCache, removeCacheOnExit } from './helpers/anvil-cache.js';
 
 const FORK_URL = process.env['MAX_WITHDRAWAL_FORK_URL'] ?? '';
 const FORK_BLOCK = process.env['MAX_WITHDRAWAL_FORK_BLOCK'] ?? '';
@@ -157,7 +158,10 @@ describeFork('§5-7 on an Anvil fork of Ethereum mainnet — what the proven cal
   beforeAll(async () => {
     const args = ['--port', String(PORT), '--chain-id', '1', '--silent', '--fork-url', FORK_URL];
     if (FORK_BLOCK) args.push('--fork-block-number', FORK_BLOCK);
+    const cache = anvilCache(process.env, args);
+    args.push(...cache.args);
     anvil = spawn(anvilBin(), args, { stdio: 'ignore' });
+    removeCacheOnExit(anvil, cache.dir);
     const deadline = Date.now() + 60_000;
     for (;;) {
       try {

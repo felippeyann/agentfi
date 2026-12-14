@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { createPublicClient, createTestClient, createWalletClient, defineChain, getAddress, http, parseAbi, stringToHex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { INVOICE_MANDATE_ABI, INVOICE_MANDATE_BYTECODE } from '../src/generated/invoice-mandate.ts';
+import { spawnAnvil } from '../src/local-tools.ts';
 
 const UPSTREAM = 'https://rpc-test.qday.info';
 const PORT = 8590;
@@ -27,7 +28,7 @@ const FIAT = parseAbi([
 
 const exe = process.platform === 'win32' ? 'anvil.exe' : 'anvil';
 const home = join(homedir(), '.foundry', 'bin', exe);
-const anvil = spawn(existsSync(home) ? home : exe, ['--fork-url', UPSTREAM, '--port', String(PORT), '--silent'], { stdio: 'ignore' });
+const anvil = spawnAnvil(['--fork-url', UPSTREAM, '--port', String(PORT), '--silent'], { bin: existsSync(home) ? home : exe });
 const stop = () => anvil.exitCode === null && anvil.kill();
 process.on('exit', stop);
 

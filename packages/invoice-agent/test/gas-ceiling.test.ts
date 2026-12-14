@@ -20,7 +20,7 @@ import type { Mandate } from '../src/mandate.js';
 import { FailPointError, InvoicePayer } from '../src/payer.js';
 import { preflight } from '../src/preflight.js';
 import { freePort } from './fixtures/free-port.js';
-import { foundryBin } from '../src/local-tools.js';
+import { spawnAnvil } from '../src/local-tools.js';
 
 const PORT = await freePort();
 const ANVIL = `http://127.0.0.1:${PORT}`;
@@ -43,7 +43,7 @@ const raw = async (method: string, params: unknown[] = []) =>
   ((await (await fetch(ANVIL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()) as { result: unknown }).result;
 
 before(async () => {
-  anvil = spawn(foundryBin('anvil'), ['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--base-fee', '7', '--silent'], { stdio: 'ignore' });
+  anvil = spawnAnvil(['--port', String(PORT), '--chain-id', String(CHAIN_ID), '--base-fee', '7', '--silent']);
   for (let i = 0; i < 100; i++) {
     if (await raw('eth_chainId').then(() => true, () => false)) break;
     await new Promise((r) => setTimeout(r, 100));
