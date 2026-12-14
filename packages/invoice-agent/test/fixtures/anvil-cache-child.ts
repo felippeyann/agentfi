@@ -8,6 +8,7 @@
  *   exit    process.exit(0) with the anvil still running
  *   throw   an uncaught exception with the anvil still running
  *   sigint  emits SIGINT to itself the way a Ctrl-C reaches node (process.emit; see the test for why not process.kill)
+ *   sighup  the same with SIGHUP (a closed console on Windows, where node cannot raise it again: ENOSYS)
  *   hold    waits until it is killed
  *
  * Prints one JSON line once the states are on disk: { dir, anvilPid }.
@@ -41,8 +42,9 @@ if (mode === 'normal') {
   process.exit(0);
 } else if (mode === 'throw') {
   throw new Error('the run failed');
-} else if (mode === 'sigint') {
-  process.emit('SIGINT', 'SIGINT');
+} else if (mode === 'sigint' || mode === 'sighup') {
+  const sig = mode === 'sigint' ? 'SIGINT' : 'SIGHUP';
+  process.emit(sig, sig);
   await new Promise((r) => setTimeout(r, 5_000)); // only reached if the signal did not end the process
   process.exit(99);
 } else {

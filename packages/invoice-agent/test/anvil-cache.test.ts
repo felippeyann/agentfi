@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, describe, it } from 'node:test';
-import { ANVIL_CACHE_MARKER, anvilCacheArgs, anvilCacheRoot, listAnvilCacheOrphans, removeAnvilCaches, spawnAnvil } from '../src/local-tools.js';
+import { ANVIL_CACHE_MARKER, anvilCacheArgs, anvilCacheRoot, hostIdentity, listAnvilCacheOrphans, removeAnvilCaches, spawnAnvil } from '../src/local-tools.js';
 import { freePort } from './fixtures/free-port.js';
 
 const PKG = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -89,7 +89,7 @@ describe('anvilCacheArgs: by default a fresh folder per anvil; AGENTFI_ANVIL_CAC
 
   it('an explicit --cache-path or --prune-history in the anvil arguments wins: no folder, no extra argument', () => {
     const root = mkdtempSync(join(tmpdir(), 'anvil-cache-explicit-'));
-    for (const args of [['--cache-path', 'x'], ['--cache-path=x'], ['--prune-history'], ['--prune-history=10']]) {
+    for (const args of [['--cache-path', 'x'], ['--cache-path=x'], ['--prune-history'], ['--prune-history=10'], ['--max-persisted-states', '0'], ['--max-persisted-states=0']]) {
       assert.deepEqual(anvilCacheArgs({ AGENTFI_ANVIL_CACHE: root }, args), [], args.join(' '));
     }
     assert.deepEqual(readdirSync(root), []);
@@ -123,7 +123,7 @@ describe('spawnAnvil: the folder goes when the anvil or its process ends', { tim
     rmSync(root, { recursive: true });
   });
 
-  for (const mode of ['exit', 'throw', 'sigint'] as const) {
+  for (const mode of ['exit', 'throw', 'sigint', 'sighup'] as const) {
     it(`the process ends (${mode}) with its anvil still running: the exit / signal hook stops the anvil and removes the folder`, async () => {
       const root = mkdtempSync(join(tmpdir(), `anvil-cache-${mode}-`));
       const r = child(mode, { ...process.env, AGENTFI_ANVIL_CACHE: root }, await freePort());
@@ -131,20 +131,30 @@ describe('spawnAnvil: the folder goes when the anvil or its process ends', { tim
       assert.ok(states(dir).length > 0);
       const end = await r.exited;
       assert.notEqual(end.code, 99, 'the signal ended the process');
+      if (mode.startsWith('sig')) {
+        assert.doesNotMatch(end.out, /ENOSYS|Uncaught|Error/, 'ended by the signal, not by an exception');
+        // Windows: SIGINT raised again ends the process at once (TerminateProcess); SIGHUP cannot be raised, so 128 + 1.
+        if (process.platform === 'win32' && mode === 'sighup') assert.equal(end.code, 129, end.out);
+      }
       assert.ok(await until(() => !alive(anvilPid)), 'the anvil was stopped');
       assert.deepEqual(readdirSync(root), [], end.out);
       rmSync(root, { recursive: true });
     });
   }
 
-  it('killed from outside (SIGTERM, SIGKILL): an orphan only once its owner and its anvil are gone; listed, and removed only on request', async () => {
+  it('killed from outside (SIGTERM, SIGKILL, taskkill /F): an orphan only once its owner and its anvil are gone; listed, and removed only on request; a live run beside it is untouched', async () => {
     const root = mkdtempSync(join(tmpdir(), 'anvil-cache-kill-'));
     const env = { ...process.env, AGENTFI_ANVIL_CACHE: root };
-    for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+    // A run that stays alive in the same root the whole time: never listed, never removed.
+    const bystander = child('hold', env, await freePort());
+    const running = await bystander.ready;
+    const ways = process.platform === 'win32' ? (['SIGTERM', 'SIGKILL', 'taskkill'] as const) : (['SIGTERM', 'SIGKILL'] as const);
+    for (const signal of ways) {
       const r = child('hold', env, await freePort());
       const { dir, anvilPid } = await r.ready;
       assert.ok(!listAnvilCacheOrphans(root).includes(dir), 'owner alive: not an orphan');
-      r.c.kill(signal);
+      if (signal === 'taskkill') assert.equal(spawnSync('taskkill', ['/F', '/PID', String(r.c.pid)]).status, 0);
+      else r.c.kill(signal);
       await r.exited;
       if (process.platform !== 'win32' && signal === 'SIGTERM') {
         // POSIX: SIGTERM reaches the handler, which stops the anvil and removes the folder.
@@ -164,19 +174,44 @@ describe('spawnAnvil: the folder goes when the anvil or its process ends', { tim
       }
       assert.ok(listAnvilCacheOrphans(root).includes(dir), 'owner and anvil gone: an orphan');
     }
+    // Markers from another host, platform or pid namespace (WSL, a container, another machine sharing the root), or
+    // without those fields, are never orphans even with dead pids: their pids cannot be checked from here.
+    const here = hostIdentity();
+    const dead = { tool: 'agentfi-anvil-cache', ownerPid: 2_147_483_000, anvilPid: null, createdAt: '' };
+    const foreign: Record<string, object> = {
+      'other-host': { ...dead, ...here, host: here.host + '-x' },
+      'other-platform': { ...dead, ...here, platform: here.platform === 'win32' ? 'linux' : 'win32' },
+      'other-pidns': { ...dead, ...here, pidNs: 'pid:[1]' },
+      'no-host-fields': dead,
+    };
+    for (const [name, m] of Object.entries(foreign)) {
+      mkdirSync(join(root, name));
+      writeFileSync(join(root, name, ANVIL_CACHE_MARKER), JSON.stringify(m));
+    }
+    mkdirSync(join(root, 'same-host'));
+    writeFileSync(join(root, 'same-host', ANVIL_CACHE_MARKER), JSON.stringify({ ...dead, ...here }));
+    const byHost = listAnvilCacheOrphans(root);
+    for (const name of Object.keys(foreign)) assert.ok(!byHost.includes(join(root, name)), name);
+    assert.ok(byHost.includes(join(root, 'same-host')), 'same host, dead pids: an orphan');
     // A folder without the marker, and one whose marker names a live owner, are never orphans.
     mkdirSync(join(root, 'not-ours'));
     const live = join(root, 'live');
     mkdirSync(live);
-    writeFileSync(join(live, ANVIL_CACHE_MARKER), JSON.stringify({ tool: 'agentfi-anvil-cache', ownerPid: process.pid, anvilPid: null, createdAt: '' }));
+    writeFileSync(join(live, ANVIL_CACHE_MARKER), JSON.stringify({ tool: 'agentfi-anvil-cache', ...hostIdentity(), ownerPid: process.pid, anvilPid: null, createdAt: '' }));
     const listed = listAnvilCacheOrphans(root);
     assert.ok(!listed.includes(join(root, 'not-ours')) && !listed.includes(live));
     const dry = spawnSync(process.execPath, ['--import', 'tsx', 'scripts/anvil-cache-orphans.mjs', '--root', root], { cwd: PKG, encoding: 'utf8' });
     assert.equal(dry.status, 0, dry.stderr);
     for (const d of listed) assert.ok(existsSync(d), 'listing removes nothing');
+    assert.ok(!listed.includes(running.dir), 'the live run is not an orphan');
     const del = spawnSync(process.execPath, ['--import', 'tsx', 'scripts/anvil-cache-orphans.mjs', '--root', root, '--delete'], { cwd: PKG, encoding: 'utf8' });
     assert.equal(del.status, 0, del.stdout + del.stderr);
-    assert.deepEqual(readdirSync(root).sort(), ['live', 'not-ours']);
+    assert.ok(states(running.dir).length > 0 && alive(running.anvilPid), 'the live run kept its folder and its anvil');
+    assert.deepEqual(readdirSync(root).filter((d) => d !== basename(running.dir)).sort(), ['live', 'no-host-fields', 'not-ours', 'other-host', 'other-pidns', 'other-platform']);
+    bystander.c.kill();
+    await bystander.exited;
+    if (process.platform !== 'win32') assert.ok(await until(() => !existsSync(running.dir)), 'POSIX: SIGTERM handled');
+    else for (const d of listAnvilCacheOrphans(root)) rmSync(d, { recursive: true }); // Windows: TerminateProcess left it
     rmSync(root, { recursive: true });
   });
 

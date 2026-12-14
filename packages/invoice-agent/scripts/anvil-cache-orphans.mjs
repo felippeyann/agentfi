@@ -3,8 +3,10 @@
 //   node --import tsx scripts/anvil-cache-orphans.mjs [--root <dir>] [--delete]
 //
 // Looks only at the direct subfolders of the root (default: AGENTFI_ANVIL_CACHE, else <os tmpdir>/agentfi-anvil) that
-// carry the marker src/local-tools.ts writes, and whose owning Node process and anvil are both gone
-// (listAnvilCacheOrphans). Never looks at ~/.foundry/anvil/tmp, never matches by prefix. Without --delete it only lists.
+// carry the marker src/local-tools.ts writes on this host, platform and pid namespace, and whose owning Node process and
+// anvil are both gone (listAnvilCacheOrphans). Markers from another host, WSL or a container sharing the root are
+// skipped (their pids cannot be checked from here). Never matches by prefix: pointed at ~/.foundry/anvil/tmp it reads
+// that folder but lists nothing there (anvil's own folders have no marker). Without --delete it only lists.
 // Not scheduled anywhere: run it by hand when a run was killed.
 import { rmSync } from 'node:fs';
 import { resolve } from 'node:path';

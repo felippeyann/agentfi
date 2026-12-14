@@ -7,13 +7,14 @@
  * By default each anvil gets its own `--cache-path`: a fresh folder (mkdtemp) under <os tmpdir>/agentfi-anvil, or
  * under `AGENTFI_ANVIL_CACHE=<dir>` when set, holding a marker (owner pid, anvil pid). It is removed when that anvil
  * exits and, as a fallback, when this process exits or gets SIGINT / SIGTERM / SIGHUP. Only folders this process
- * created are removed; an explicit `--cache-path` / `--prune-history` in the anvil arguments wins (no folder).
+ * created are removed; an explicit `--cache-path` / `--prune-history` / `--max-persisted-states 0` in the anvil arguments
+ * wins (no folder).
  * Same contract as packages/invoice-agent/src/local-tools.ts (whose scripts/anvil-cache-orphans.mjs lists the folders
  * a killed run left in the same root).
  */
 import type { ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { constants as osConstants, hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const MARKER = 'agentfi-anvil-cache.json';
@@ -22,7 +23,14 @@ let hooksInstalled = false;
 const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 function writeMarker(dir: string, anvilPid: number | null): void {
-  writeFileSync(join(dir, MARKER), JSON.stringify({ tool: 'agentfi-anvil-cache', ownerPid: process.pid, anvilPid, createdAt: new Date().toISOString() }));
+  let pidNs: string | null = null;
+  try {
+    pidNs = readlinkSync('/proc/self/ns/pid');
+  } catch {
+    /* not Linux */
+  }
+  // host / platform / pidNs: the orphan script compares pids only for markers written where it runs.
+  writeFileSync(join(dir, MARKER), JSON.stringify({ tool: 'agentfi-anvil-cache', host: hostname(), platform: process.platform, pidNs, ownerPid: process.pid, anvilPid, createdAt: new Date().toISOString() }));
 }
 
 function removeOne(dir: string): boolean {
@@ -49,14 +57,19 @@ function onSignal(signal: NodeJS.Signals): void {
   removeAnvilCaches();
   if (process.listenerCount(signal) === 1) {
     for (const s of SIGNALS) process.removeListener(s, onSignal);
-    process.kill(process.pid, signal);
+    try {
+      process.kill(process.pid, signal);
+    } catch {
+      process.exit(128 + (osConstants.signals[signal] ?? 0)); // SIGHUP on Windows cannot be raised again (ENOSYS)
+    }
   }
 }
 
-/** The folder the per-anvil cache folders go to: `AGENTFI_ANVIL_CACHE` when set (not blank), else <tmpdir>/agentfi-anvil. */
+/** The folder the per-anvil cache folders go to: `AGENTFI_ANVIL_CACHE` when set (not blank), else <tmpdir>/agentfi-anvil (POSIX: agentfi-anvil-<uid>). */
 export function anvilCacheRoot(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env['AGENTFI_ANVIL_CACHE']?.trim();
-  return explicit ? resolve(explicit) : join(tmpdir(), 'agentfi-anvil');
+  if (explicit) return resolve(explicit);
+  return join(tmpdir(), typeof process.getuid === 'function' ? `agentfi-anvil-${process.getuid()}` : 'agentfi-anvil');
 }
 
 /**
@@ -64,11 +77,14 @@ export function anvilCacheRoot(env: NodeJS.ProcessEnv = process.env): string {
  * `--cache-path` / `--prune-history`.
  */
 export function anvilCache(env: NodeJS.ProcessEnv = process.env, anvilArgs: readonly string[] = []): { args: string[]; dir: string | null } {
-  if (anvilArgs.some((a) => a === '--cache-path' || a.startsWith('--cache-path=') || a === '--prune-history' || a.startsWith('--prune-history='))) {
+  if (anvilArgs.some((a, i) => a === '--cache-path' || a.startsWith('--cache-path=') || a === '--prune-history' || a.startsWith('--prune-history=') ||
+    a === '--max-persisted-states=0' || (a === '--max-persisted-states' && anvilArgs[i + 1] === '0'))) {
     return { args: [], dir: null };
   }
   const root = anvilCacheRoot(env);
-  mkdirSync(root, { recursive: true });
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const st = lstatSync(root);
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`anvil cache root ${root} is not a plain directory; refusing to use it`);
   const dir = mkdtempSync(join(root, `anvil-${process.pid}-`));
   writeMarker(dir, null);
   ownCaches.set(dir, null);

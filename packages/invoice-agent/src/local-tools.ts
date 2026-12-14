@@ -7,9 +7,9 @@
  * the one used (a machine where ~/.foundry/bin is blocked or stale can put another version first).
  */
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
-import { homedir, tmpdir } from 'node:os';
+import { constants as osConstants, homedir, hostname, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 
 export type FoundryTool = 'anvil' | 'forge' | 'cast';
@@ -42,28 +42,55 @@ export function foundryBin(name: FoundryTool, env: NodeJS.ProcessEnv = process.e
  * (mkdtemp) under <os tmpdir>/agentfi-anvil, or under `AGENTFI_ANVIL_CACHE=<dir>` when that is set. The folder holds a
  * marker (ANVIL_CACHE_MARKER: the owning Node pid, then the anvil pid) and is removed when that anvil exits, and as a
  * fallback when this process exits or gets SIGINT / SIGTERM / SIGHUP. Only folders this process created are ever
- * removed: nothing is matched by prefix, the shared ~/.foundry/anvil/tmp is never touched. An explicit `--cache-path`
- * or `--prune-history` in the anvil's own arguments wins: no folder is created and nothing is removed.
+ * removed: nothing is matched by prefix, and an anvil started through here never writes to ~/.foundry/anvil/tmp (an
+ * anvil started by hand still does). An explicit `--cache-path`, `--prune-history` or `--max-persisted-states 0`
+ * in the anvil's own arguments wins: no folder is created and nothing is removed.
  *
  * A process killed without a chance to run code (SIGKILL, TerminateProcess, a crash of node itself) leaves its folder
- * behind: listAnvilCacheOrphans() finds the folders that carry the marker and whose owner and anvil are both gone;
+ * behind (now under the root above, with the marker; a process killed between mkdtemp and the marker leaves a folder
+ * without it, which is never listed): listAnvilCacheOrphans() finds the folders that carry the marker, were written
+ * on this host, platform and pid namespace, and whose owner and anvil are both gone;
  * `node --import tsx scripts/anvil-cache-orphans.mjs` lists them, and removes them only with `--delete`.
  */
 export const ANVIL_CACHE_MARKER = 'agentfi-anvil-cache.json';
 const MARKER_TOOL = 'agentfi-anvil-cache';
 
-/** The folder the per-anvil cache folders go to: `AGENTFI_ANVIL_CACHE` when set (not blank), else <tmpdir>/agentfi-anvil. */
+/**
+ * The folder the per-anvil cache folders go to: `AGENTFI_ANVIL_CACHE` when set (not blank), else <tmpdir>/agentfi-anvil
+ * (on POSIX <tmpdir>/agentfi-anvil-<uid>, so that two users of one machine do not share it).
+ */
 export function anvilCacheRoot(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env['AGENTFI_ANVIL_CACHE']?.trim();
-  return explicit ? resolve(explicit) : join(tmpdir(), 'agentfi-anvil');
+  if (explicit) return resolve(explicit);
+  return join(tmpdir(), typeof process.getuid === 'function' ? `agentfi-anvil-${process.getuid()}` : 'agentfi-anvil');
 }
 
-interface Marker { tool: string; ownerPid: number; anvilPid: number | null; createdAt: string }
+/** Creates the root if needed; refuses a root that is a symbolic link (or junction) or not a directory. */
+function ensureRoot(root: string): void {
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const st = lstatSync(root);
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`anvil cache root ${root} is not a plain directory; refusing to use it`);
+}
+
+/** Where the marker was written: two processes can only compare pids when these three match. */
+interface HostId { host: string; platform: string; pidNs: string | null }
+function pidNamespace(): string | null {
+  try {
+    return readlinkSync('/proc/self/ns/pid'); // Linux (WSL, containers): e.g. pid:[4026531836]
+  } catch {
+    return null;
+  }
+}
+export function hostIdentity(): HostId {
+  return { host: hostname(), platform: process.platform, pidNs: pidNamespace() };
+}
+
+interface Marker extends Partial<HostId> { tool: string; ownerPid: number; anvilPid: number | null; createdAt: string }
 const ownCaches = new Map<string, ChildProcess | null>();
 let hooksInstalled = false;
 
 function writeMarker(dir: string, anvilPid: number | null): void {
-  const m: Marker = { tool: MARKER_TOOL, ownerPid: process.pid, anvilPid, createdAt: new Date().toISOString() };
+  const m: Marker = { tool: MARKER_TOOL, ...hostIdentity(), ownerPid: process.pid, anvilPid, createdAt: new Date().toISOString() };
   writeFileSync(join(dir, ANVIL_CACHE_MARKER), JSON.stringify(m));
 }
 
@@ -79,10 +106,15 @@ function removeOne(dir: string): boolean {
 
 function onSignal(signal: NodeJS.Signals): void {
   removeAnvilCaches();
-  // Keep the signal's usual effect: when nobody else handles it, stop listening and raise it again.
+  // Keep the signal's usual effect: when nobody else handles it, stop listening and raise it again. Where the
+  // platform cannot raise it (SIGHUP on Windows: ENOSYS), end the way the signal would: 128 + its number.
   if (process.listenerCount(signal) === 1) {
     for (const s of SIGNALS) process.removeListener(s, onSignal);
-    process.kill(process.pid, signal);
+    try {
+      process.kill(process.pid, signal);
+    } catch {
+      process.exit(128 + (osConstants.signals[signal] ?? 0));
+    }
   }
 }
 const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
@@ -96,18 +128,20 @@ function installHooks(): void {
 
 /** Whether the anvil arguments already say where (or whether) states are persisted. */
 function explicitStateConfig(args: readonly string[]): boolean {
-  return args.some((a) => a === '--cache-path' || a.startsWith('--cache-path=') || a === '--prune-history' || a.startsWith('--prune-history='));
+  return args.some((a, i) =>
+    a === '--cache-path' || a.startsWith('--cache-path=') || a === '--prune-history' || a.startsWith('--prune-history=') ||
+    a === '--max-persisted-states=0' || (a === '--max-persisted-states' && args[i + 1] === '0'));
 }
 
 /**
  * `--cache-path <a new folder of this process>`, or nothing when `anvilArgs` already carry `--cache-path` /
- * `--prune-history`. The folder is removed by removeAnvilCaches() (on exit, on SIGINT / SIGTERM / SIGHUP) or, through
+ * `--prune-history` / `--max-persisted-states 0`. The folder is removed by removeAnvilCaches() (on exit, on SIGINT / SIGTERM / SIGHUP) or, through
  * spawnAnvil(), as soon as that anvil exits.
  */
 export function anvilCacheArgs(env: NodeJS.ProcessEnv = process.env, anvilArgs: readonly string[] = []): string[] {
   if (explicitStateConfig(anvilArgs)) return [];
   const root = anvilCacheRoot(env);
-  mkdirSync(root, { recursive: true });
+  ensureRoot(root);
   const dir = mkdtempSync(join(root, `anvil-${process.pid}-`));
   writeMarker(dir, null);
   ownCaches.set(dir, null);
@@ -117,12 +151,13 @@ export function anvilCacheArgs(env: NodeJS.ProcessEnv = process.env, anvilArgs: 
 
 /**
  * Starts anvil (foundryBin('anvil'), or `opts.bin`) with `args` plus its own cache folder (anvilCacheArgs), removed
- * when that anvil exits. The one entry point the demos, fixtures, tests and scripts use to start an anvil.
+ * when that anvil exits. The one entry point the demos, fixtures, tests and scripts use to start an anvil. Never
+ * detached: on Windows that keeps the anvil in node's job object, so it dies with the process that started it.
  */
 export function spawnAnvil(args: readonly string[], opts: { bin?: string; env?: NodeJS.ProcessEnv; spawn?: SpawnOptions } = {}): ChildProcess {
   const env = opts.env ?? process.env;
   const cache = anvilCacheArgs(env, args);
-  const child = spawn(opts.bin ?? foundryBin('anvil', env), [...args, ...cache], { stdio: 'ignore', ...opts.spawn });
+  const child = spawn(opts.bin ?? foundryBin('anvil', env), [...args, ...cache], { stdio: 'ignore', ...opts.spawn, detached: false });
   const dir = cache[1];
   if (dir) {
     ownCaches.set(dir, child);
@@ -159,9 +194,11 @@ function alive(pid: number | null): boolean {
 
 /**
  * Cache folders under `root` left by a process that could not clean up (SIGKILL, a forced termination): only the
- * direct subfolders that carry this tool's marker, whose owning Node process and anvil are both gone, and that this
- * process did not create. Anything else (no marker, unreadable marker, a live pid) is left alone. A reused pid only
- * makes a folder look alive, never orphaned. Lists; removing is the caller's choice.
+ * direct subfolders that carry this tool's marker written on this host, platform and pid namespace (hostIdentity()),
+ * whose owning Node process and anvil are both gone, and that this process did not create. Anything else (no marker,
+ * an unreadable marker, a marker from another host / WSL / container or without the host fields, a live pid) is left
+ * alone. Within one pid space a reused pid only makes a folder look alive, never orphaned; two pid spaces that share
+ * a root and report the same host, platform and namespace are not told apart. Lists; removing is the caller's choice.
  */
 export function listAnvilCacheOrphans(root: string = anvilCacheRoot()): string[] {
   if (!existsSync(root)) return [];
@@ -177,6 +214,8 @@ export function listAnvilCacheOrphans(root: string = anvilCacheRoot()): string[]
       continue;
     }
     if (m.tool !== MARKER_TOOL || !Number.isInteger(m.ownerPid)) continue;
+    const here = hostIdentity();
+    if (m.host !== here.host || m.platform !== here.platform || (m.pidNs ?? null) !== here.pidNs) continue;
     if (alive(m.ownerPid) || alive(m.anvilPid)) continue;
     out.push(dir);
   }
