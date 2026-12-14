@@ -92,10 +92,11 @@ Read the `RESULT {json}` line, not only the exit code:
   transaction's own receipt (its logs, in its own block) showing that it did not settle your invoice, and only when
   that receipt is complete and consistent (the transaction asked for, its logs agreeing with its own logs bloom).
   A `mismatch` because the transaction or the declared block is elsewhere needs that block to be at or below the
-  RPC's finalized block; a node stuck on a fork below finality, or a load-balanced RPC answering these two reads
-  from different backends, can still produce one. The check trusts the RPC's answers once they are complete and
-  consistent: an RPC that forges the logs together with a matching bloom is believed. If you suspect a faulty RPC,
-  confirm a `not_paid` or such a `mismatch` with another one before telling the payer.
+  RPC's finalized block; a node stuck on a fork below finality, or a load-balanced RPC answering the lookup of the
+  transaction or declared block and the read of the finalized block from different backends, can still produce one.
+  The check trusts the RPC's answers once they are complete and consistent: an RPC that forges the logs together
+  with a matching bloom is believed. If you suspect a faulty RPC, confirm a `not_paid` or such a `mismatch` with
+  another one before telling the payer.
 - `inconclusive` is never a settle, and it is not always a genuine payment: a forged receipt can also come back
   `inconclusive` (the bloom is a filter with false positives, and a node on a short fork answers like one behind).
   Cap the retries and hand the receipt to a person, as `ap.mjs` does.
